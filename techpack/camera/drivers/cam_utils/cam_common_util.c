@@ -3,6 +3,9 @@
  * Copyright (c) 2017-2019, The Linux Foundation. All rights reserved.
  */
 
+#include <linux/export.h>
+#include <linux/mm.h>
+#include <linux/preempt.h>
 #include <linux/string.h>
 #include <linux/types.h>
 #include <linux/slab.h>
@@ -48,3 +51,34 @@ uint32_t cam_common_util_remove_duplicate_arr(int32_t *arr, uint32_t num)
 
 	return wr_idx;
 }
+
+int cam_common_mem_kdup(void **dst, const void *src, size_t size)
+{
+	gfp_t flag = GFP_KERNEL;
+
+	if (!dst || !src || !size) {
+		CAM_ERR(CAM_UTIL, "Invalid params dst: %pK src: %pK size: %zu",
+			dst, src, size);
+		return -EINVAL;
+	}
+
+	if (!in_task())
+		flag = GFP_ATOMIC;
+
+	*dst = kvzalloc(size, flag);
+	if (!*dst) {
+		CAM_ERR(CAM_UTIL, "Failed to allocate memory of size %zu",
+			size);
+		return -ENOMEM;
+	}
+
+	memcpy(*dst, src, size);
+	return 0;
+}
+EXPORT_SYMBOL(cam_common_mem_kdup);
+
+void cam_common_mem_free(void *memory)
+{
+	kvfree(memory);
+}
+EXPORT_SYMBOL(cam_common_mem_free);

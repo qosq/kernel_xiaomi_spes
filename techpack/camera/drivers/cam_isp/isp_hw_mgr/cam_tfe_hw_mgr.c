@@ -4,6 +4,7 @@
  * Copyright (c) 2023 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
+#include <linux/compiler.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
@@ -3680,8 +3681,11 @@ static int cam_isp_tfe_packet_generic_blob_handler(void *user_data,
 	CAM_DBG(CAM_ISP, "BLOB Type: %d", blob_type);
 	switch (blob_type) {
 	case CAM_ISP_TFE_GENERIC_BLOB_TYPE_HFR_CONFIG: {
-		struct cam_isp_tfe_resource_hfr_config    *hfr_config =
+		struct cam_isp_tfe_resource_hfr_config *hfr_config_u =
 			(struct cam_isp_tfe_resource_hfr_config *)blob_data;
+		struct cam_isp_tfe_resource_hfr_config *hfr_config = NULL;
+		size_t hfr_config_size = 0;
+		uint32_t num_ports = 0;
 
 		if (blob_size <
 			sizeof(struct cam_isp_tfe_resource_hfr_config)) {
@@ -3689,36 +3693,52 @@ static int cam_isp_tfe_packet_generic_blob_handler(void *user_data,
 			return -EINVAL;
 		}
 
-		if (hfr_config->num_ports > CAM_ISP_TFE_OUT_RES_MAX) {
+		num_ports = READ_ONCE(hfr_config_u->num_ports);
+		if (num_ports > CAM_ISP_TFE_OUT_RES_MAX) {
 			CAM_ERR(CAM_ISP, "Invalid num_ports %u in hfr config",
-				hfr_config->num_ports);
+				num_ports);
 			return -EINVAL;
 		}
 
 		/* Check for integer overflow */
-		if (hfr_config->num_ports > 1) {
-			if (sizeof(struct cam_isp_tfe_resource_hfr_config) >
+		if (num_ports > 1) {
+			if (sizeof(struct cam_isp_tfe_port_hfr_config) >
 				((UINT_MAX -
 				sizeof(struct cam_isp_tfe_resource_hfr_config))
-				/ (hfr_config->num_ports - 1))) {
+				/ (num_ports - 1))) {
 				CAM_ERR(CAM_ISP,
-					"Max size exceeded in hfr config num_ports:%u size per port:%lu",
-					hfr_config->num_ports,
+					"Max size exceeded in hfr config num_ports:%u size per port:%zu",
+					num_ports,
 					sizeof(struct
-					cam_isp_tfe_resource_hfr_config));
+					cam_isp_tfe_port_hfr_config));
 				return -EINVAL;
 			}
 		}
 
-		if ((hfr_config->num_ports != 0) && (blob_size <
-			(sizeof(struct cam_isp_tfe_resource_hfr_config) +
-			(hfr_config->num_ports - 1) *
-			sizeof(struct cam_isp_tfe_port_hfr_config)))) {
-			CAM_ERR(CAM_ISP, "Invalid blob size %u expected %lu",
-				blob_size,
-				sizeof(struct cam_isp_tfe_resource_hfr_config) +
-				(hfr_config->num_ports - 1) *
-				sizeof(struct cam_isp_tfe_resource_hfr_config));
+		hfr_config_size =
+			sizeof(struct cam_isp_tfe_resource_hfr_config) +
+			(num_ports > 1 ? (size_t)(num_ports - 1) *
+			sizeof(struct cam_isp_tfe_port_hfr_config) : 0);
+
+		if (blob_size < hfr_config_size) {
+			CAM_ERR(CAM_ISP, "Invalid blob size %u expected %zu",
+				blob_size, hfr_config_size);
+			return -EINVAL;
+		}
+
+		rc = cam_common_mem_kdup((void **)&hfr_config, hfr_config_u,
+			hfr_config_size);
+		if (rc) {
+			CAM_ERR(CAM_ISP,
+				"Failed to kdup hfr_config rc: %d", rc);
+			return rc;
+		}
+
+		if (hfr_config->num_ports != num_ports) {
+			CAM_ERR(CAM_ISP,
+				"HFR num_ports changed during copy: %u vs %u",
+				hfr_config->num_ports, num_ports);
+			cam_common_mem_free(hfr_config);
 			return -EINVAL;
 		}
 
@@ -3726,42 +3746,63 @@ static int cam_isp_tfe_packet_generic_blob_handler(void *user_data,
 			hfr_config, prepare);
 		if (rc)
 			CAM_ERR(CAM_ISP, "HFR Update Failed");
+		cam_common_mem_free(hfr_config);
 	}
 		break;
 	case CAM_ISP_TFE_GENERIC_BLOB_TYPE_CLOCK_CONFIG: {
-		struct cam_isp_tfe_clock_config    *clock_config =
+		struct cam_isp_tfe_clock_config *clock_config_u =
 			(struct cam_isp_tfe_clock_config *)blob_data;
+		struct cam_isp_tfe_clock_config *clock_config = NULL;
+		size_t clock_config_size = 0;
+		uint32_t num_rdi = 0;
 
 		if (blob_size < sizeof(struct cam_isp_tfe_clock_config)) {
 			CAM_ERR(CAM_ISP, "Invalid blob size %u", blob_size);
 			return -EINVAL;
 		}
 
-		if (clock_config->num_rdi > CAM_TFE_RDI_NUM_MAX) {
+		num_rdi = READ_ONCE(clock_config_u->num_rdi);
+		if (num_rdi > CAM_TFE_RDI_NUM_MAX) {
 			CAM_ERR(CAM_ISP, "Invalid num_rdi %u in clock config",
-				clock_config->num_rdi);
+				num_rdi);
 			return -EINVAL;
 		}
 		/* Check integer overflow */
-		if (clock_config->num_rdi > 1) {
-			if (sizeof(uint64_t) > ((UINT_MAX-
-				sizeof(struct cam_isp_tfe_clock_config))/
-				(clock_config->num_rdi - 1))) {
+		if (num_rdi > 1) {
+			if (sizeof(uint64_t) > ((UINT_MAX -
+				sizeof(struct cam_isp_tfe_clock_config)) /
+				(num_rdi - 1))) {
 				CAM_ERR(CAM_ISP,
-					"Max size exceeded in clock config num_rdi:%u size per port:%lu",
-					clock_config->num_rdi,
+					"Max size exceeded in clock config num_rdi:%u size per port:%zu",
+					num_rdi,
 					sizeof(uint64_t));
 				return -EINVAL;
 			}
 		}
 
-		if ((clock_config->num_rdi != 0) && (blob_size <
-			(sizeof(struct cam_isp_tfe_clock_config) +
-			sizeof(uint64_t) * (clock_config->num_rdi - 1)))) {
-			CAM_ERR(CAM_ISP, "Invalid blob size %u expected %lu",
-				blob_size,
-				sizeof(uint32_t) * 2 + sizeof(uint64_t) *
-				(clock_config->num_rdi + 2));
+		clock_config_size = sizeof(struct cam_isp_tfe_clock_config) +
+			(num_rdi > 1 ?
+			(size_t)(num_rdi - 1) * sizeof(uint64_t) : 0);
+
+		if (blob_size < clock_config_size) {
+			CAM_ERR(CAM_ISP, "Invalid blob size %u expected %zu",
+				blob_size, clock_config_size);
+			return -EINVAL;
+		}
+
+		rc = cam_common_mem_kdup((void **)&clock_config, clock_config_u,
+			clock_config_size);
+		if (rc) {
+			CAM_ERR(CAM_ISP,
+				"Failed to kdup clock_config rc: %d", rc);
+			return rc;
+		}
+
+		if (clock_config->num_rdi != num_rdi) {
+			CAM_ERR(CAM_ISP,
+				"Clock num_rdi changed during copy: %u vs %u",
+				clock_config->num_rdi, num_rdi);
+			cam_common_mem_free(clock_config);
 			return -EINVAL;
 		}
 
@@ -3769,90 +3810,137 @@ static int cam_isp_tfe_packet_generic_blob_handler(void *user_data,
 			clock_config, prepare);
 		if (rc)
 			CAM_ERR(CAM_ISP, "Clock Update Failed");
+		cam_common_mem_free(clock_config);
 	}
 		break;
 	case CAM_ISP_TFE_GENERIC_BLOB_TYPE_BW_CONFIG_V2: {
 		size_t bw_config_size = 0;
-		struct cam_isp_tfe_bw_config_v2    *bw_config =
+		uint32_t num_paths = 0;
+		struct cam_isp_tfe_bw_config_v2 *bw_config_u =
 			(struct cam_isp_tfe_bw_config_v2 *)blob_data;
-		struct cam_isp_prepare_hw_update_data   *prepare_hw_data;
+		struct cam_isp_tfe_bw_config_v2 *bw_config = NULL;
+		struct cam_isp_prepare_hw_update_data *prepare_hw_data;
 
 		if (blob_size < sizeof(struct cam_isp_tfe_bw_config_v2)) {
 			CAM_ERR(CAM_ISP, "Invalid blob size %u", blob_size);
 			return -EINVAL;
 		}
 
-		if ((bw_config->num_paths > CAM_ISP_MAX_PER_PATH_VOTES) ||
-			!bw_config->num_paths) {
-			CAM_ERR(CAM_ISP, "Invalid num paths %d",
-				bw_config->num_paths);
+		num_paths = READ_ONCE(bw_config_u->num_paths);
+		if (!num_paths || num_paths > CAM_ISP_MAX_PER_PATH_VOTES) {
+			CAM_ERR(CAM_ISP, "Invalid num paths %u", num_paths);
 			return -EINVAL;
 		}
 
 		/* Check for integer overflow */
-		if (bw_config->num_paths > 1) {
+		if (num_paths > 1) {
 			if (sizeof(struct cam_axi_per_path_bw_vote) >
 				((UINT_MAX -
 				sizeof(struct cam_isp_tfe_bw_config_v2)) /
-				(bw_config->num_paths - 1))) {
+				(num_paths - 1))) {
 				CAM_ERR(CAM_ISP,
-					"Size exceeds limit paths:%u size per path:%lu",
-					bw_config->num_paths - 1,
+					"Size exceeds limit paths:%u size per path:%zu",
+					num_paths - 1,
 					sizeof(
 					struct cam_axi_per_path_bw_vote));
 				return -EINVAL;
 			}
 		}
 
-		if ((bw_config->num_paths != 0) && (blob_size <
-			(sizeof(struct cam_isp_tfe_bw_config_v2) +
-			((bw_config->num_paths - 1) *
-			sizeof(struct cam_axi_per_path_bw_vote))))) {
+		bw_config_size = sizeof(struct cam_isp_tfe_bw_config_v2) +
+			((size_t)(num_paths - 1) *
+			sizeof(struct cam_axi_per_path_bw_vote));
+
+		if (blob_size < bw_config_size) {
 			CAM_ERR(CAM_ISP,
-				"Invalid blob size: %u, num_paths: %u, bw_config size: %lu, per_path_vote size: %lu",
-				blob_size, bw_config->num_paths,
+				"Invalid blob size: %u, num_paths: %u, bw_config size: %zu, per_path_vote size: %zu",
+				blob_size, num_paths,
 				sizeof(struct cam_isp_tfe_bw_config_v2),
 				sizeof(struct cam_axi_per_path_bw_vote));
 			return -EINVAL;
 		}
 
-		if (!prepare || !prepare->priv ||
-			(bw_config->usage_type >= CAM_TFE_HW_NUM_MAX)) {
+		if (!prepare->priv) {
 			CAM_ERR(CAM_ISP, "Invalid inputs");
 			return -EINVAL;
 		}
 
-		prepare_hw_data = (struct cam_isp_prepare_hw_update_data  *)
+		rc = cam_common_mem_kdup((void **)&bw_config, bw_config_u,
+			bw_config_size);
+		if (rc) {
+			CAM_ERR(CAM_ISP,
+				"Failed to kdup bw_config rc: %d", rc);
+			return rc;
+		}
+
+		if (bw_config->num_paths != num_paths) {
+			CAM_ERR(CAM_ISP,
+				"BW num_paths changed during copy: %u vs %u",
+				bw_config->num_paths, num_paths);
+			cam_common_mem_free(bw_config);
+			return -EINVAL;
+		}
+
+		if (bw_config->usage_type >= CAM_TFE_HW_NUM_MAX) {
+			CAM_ERR(CAM_ISP, "Invalid usage_type %u",
+				bw_config->usage_type);
+			cam_common_mem_free(bw_config);
+			return -EINVAL;
+		}
+
+		prepare_hw_data = (struct cam_isp_prepare_hw_update_data *)
 			prepare->priv;
+
+		if (bw_config_size >
+			sizeof(
+			prepare_hw_data->bw_config_v2[bw_config->usage_type])) {
+			CAM_ERR(CAM_ISP,
+				"bw_config_size %zu exceeds destination %zu",
+				bw_config_size,
+				sizeof(
+				prepare_hw_data->bw_config_v2[
+					bw_config->usage_type]));
+			cam_common_mem_free(bw_config);
+			return -EINVAL;
+		}
 
 		memset(&prepare_hw_data->bw_config_v2[bw_config->usage_type],
 			0, sizeof(
 			prepare_hw_data->bw_config_v2[bw_config->usage_type]));
-		bw_config_size = sizeof(struct cam_isp_tfe_bw_config_v2) +
-			((bw_config->num_paths - 1) *
-			sizeof(struct cam_axi_per_path_bw_vote));
 		memcpy(&prepare_hw_data->bw_config_v2[bw_config->usage_type],
 			bw_config, bw_config_size);
 
 		prepare_hw_data->bw_config_version = CAM_ISP_BW_CONFIG_V2;
 		prepare_hw_data->bw_config_valid[bw_config->usage_type] = true;
+		cam_common_mem_free(bw_config);
 	}
 
 		break;
 	case CAM_ISP_TFE_GENERIC_BLOB_TYPE_CSID_CLOCK_CONFIG: {
-		struct cam_isp_tfe_csid_clock_config    *clock_config =
+		struct cam_isp_tfe_csid_clock_config *clock_config_u =
 			(struct cam_isp_tfe_csid_clock_config *)blob_data;
+		struct cam_isp_tfe_csid_clock_config *clock_config = NULL;
 
 		if (blob_size < sizeof(struct cam_isp_tfe_csid_clock_config)) {
-			CAM_ERR(CAM_ISP, "Invalid blob size %u expected %u",
+			CAM_ERR(CAM_ISP, "Invalid blob size %u expected %zu",
 				blob_size,
 				sizeof(struct cam_isp_tfe_csid_clock_config));
 			return -EINVAL;
 		}
+
+		rc = cam_common_mem_kdup((void **)&clock_config, clock_config_u,
+			sizeof(struct cam_isp_tfe_csid_clock_config));
+		if (rc) {
+			CAM_ERR(CAM_ISP,
+				"Failed to kdup csid clock_config rc: %d", rc);
+			return rc;
+		}
+
 		rc = cam_isp_tfe_blob_csid_clock_update(blob_type, blob_info,
 			clock_config, prepare);
 		if (rc)
 			CAM_ERR(CAM_ISP, "Clock Update Failed");
+		cam_common_mem_free(clock_config);
 	}
 		break;
 	default:

@@ -64,4 +64,27 @@ int cam_common_util_get_string_index(const char **strings,
 uint32_t cam_common_util_remove_duplicate_arr(int32_t *array,
 	uint32_t num);
 
+/**
+ * cam_common_mem_kdup()
+ *
+ * @brief                  Allocate kernel memory and copy source buffer
+ *
+ * @dst:                   Pointer to store allocated destination buffer
+ * @src:                   Source buffer to copy from
+ * @size:                  Number of bytes to allocate and copy
+ *
+ * @return:                0 for success
+ *                         -EINVAL or -ENOMEM for failure
+ */
+int cam_common_mem_kdup(void **dst, const void *src, size_t size);
+
+/**
+ * cam_common_mem_free()
+ *
+ * @brief                  Free memory allocated by cam_common_mem_kdup()
+ *
+ * @memory:                Pointer to memory to free
+ */
+void cam_common_mem_free(void *memory);
+
 #endif /* _CAM_COMMON_UTIL_H_ */
