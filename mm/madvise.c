@@ -448,7 +448,7 @@ static void madvise_cold_page_range(struct mmu_gather *tlb,
 			     unsigned long addr, unsigned long end)
 {
 	tlb_start_vma(tlb, vma);
-	walk_page_range(vma->vm_mm, addr, end, &cold_walk_ops, NULL);
+	walk_page_range(vma->vm_mm, addr, end, &cold_walk_ops, tlb);
 	tlb_end_vma(tlb, vma);
 }
 
