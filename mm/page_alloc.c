@@ -335,7 +335,7 @@ int watermark_boost_factor __read_mostly;
 #else
 int watermark_boost_factor __read_mostly = 15000;
 #endif
-int watermark_scale_factor = 10;
+int watermark_scale_factor = 20;
 
 /*
  * Extra memory for the system to try freeing. Used to temporarily
@@ -5233,11 +5233,14 @@ long si_mem_available(void)
 	unsigned long wmark_low = 0;
 	unsigned long pages[NR_LRU_LISTS];
 	unsigned long reclaimable;
+        unsigned long file_pages;
 	struct zone *zone;
 	int lru;
 
-	for (lru = LRU_BASE; lru < NR_LRU_LISTS; lru++)
-		pages[lru] = global_node_page_state(NR_LRU_BASE + lru);
+        for (lru = LRU_BASE; lru < NR_LRU_LISTS; lru++) {
+             long nr = global_node_page_state(NR_LRU_BASE + lru);
+             pages[lru] = nr > 0 ? nr : 0;
+        }
 
 	for_each_zone(zone)
 		wmark_low += low_wmark_pages(zone);
@@ -5254,6 +5257,11 @@ long si_mem_available(void)
 	 * low watermark worth of cache, needs to stay.
 	 */
 	pagecache = pages[LRU_ACTIVE_FILE] + pages[LRU_INACTIVE_FILE];
+        file_pages = global_node_page_state(NR_FILE_PAGES) -
+                     global_node_page_state(NR_SHMEM) -
+                     total_swapcache_pages();
+        if (pagecache > file_pages)
+            pagecache = file_pages;
 	pagecache -= min(pagecache / 2, wmark_low);
 	available += pagecache;
 
@@ -6768,6 +6776,7 @@ static void __meminit pgdat_init_internals(struct pglist_data *pgdat)
 	pgdat_page_ext_init(pgdat);
 	spin_lock_init(&pgdat->lru_lock);
 	lruvec_init(node_lruvec(pgdat));
+	lru_gen_init_pgdat(pgdat);
 }
 
 static void __meminit zone_init_internals(struct zone *zone, enum zone_type idx, int nid,
