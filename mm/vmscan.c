@@ -4838,7 +4838,8 @@ static int shrink_one(struct lruvec *lruvec, struct scan_control *sc)
 
 	success = try_to_shrink_lruvec(lruvec, sc);
 
-	shrink_slab(sc->gfp_mask, pgdat->node_id, memcg, sc->priority);
+	if (mem_cgroup_disabled() || memcg_kmem_enabled())
+		shrink_slab(sc->gfp_mask, pgdat->node_id, memcg, sc->priority);
 
 	vmpressure(sc->gfp_mask, memcg, false, sc->nr_scanned - scanned,
 		   sc->nr_reclaimed - reclaimed);
@@ -5014,10 +5015,18 @@ static void lru_gen_shrink_node(struct pglist_data *pgdat, struct scan_control *
 	if (current_is_kswapd())
 		sc->nr_reclaimed = 0;
 
-	if (mem_cgroup_disabled())
+	if (mem_cgroup_disabled()) {
 		shrink_one(&pgdat->lruvec, sc);
-	else
+	} else {
 		shrink_many(pgdat, sc);
+#ifdef CONFIG_MEMCG
+		if (!memcg_kmem_enabled()) {
+			shrink_slab(sc->gfp_mask, pgdat->node_id,
+				    root_mem_cgroup, sc->priority);
+			flush_reclaim_state(sc);
+		}
+#endif
+	}
 
 	if (current_is_kswapd())
 		sc->nr_reclaimed += reclaimed;
