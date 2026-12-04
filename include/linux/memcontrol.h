@@ -650,13 +650,13 @@ static inline
 unsigned long mem_cgroup_get_lru_size(struct lruvec *lruvec, enum lru_list lru)
 {
 	struct mem_cgroup_per_node *mz;
-	unsigned long nr_pages = 0;
+	long nr_pages = 0;
 	int zid;
 
 	mz = container_of(lruvec, struct mem_cgroup_per_node, lruvec);
 	for (zid = 0; zid < MAX_NR_ZONES; zid++)
-		nr_pages += mz->lru_zone_size[zid][lru];
-	return nr_pages;
+		nr_pages += (long)mz->lru_zone_size[zid][lru];
+	return nr_pages > 0 ? nr_pages : 0;
 }
 
 static inline
@@ -664,9 +664,11 @@ unsigned long mem_cgroup_get_zone_lru_size(struct lruvec *lruvec,
 		enum lru_list lru, int zone_idx)
 {
 	struct mem_cgroup_per_node *mz;
+	long nr_pages;
 
 	mz = container_of(lruvec, struct mem_cgroup_per_node, lruvec);
-	return mz->lru_zone_size[zone_idx][lru];
+	nr_pages = (long)mz->lru_zone_size[zone_idx][lru];
+	return nr_pages > 0 ? nr_pages : 0;
 }
 
 void mem_cgroup_handle_over_high(void);

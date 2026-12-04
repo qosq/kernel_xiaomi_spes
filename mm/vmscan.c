@@ -3278,7 +3278,7 @@ static void reset_batch_size(struct lruvec *lruvec, struct lru_gen_mm_walk *walk
 
 		if (lru_gen_is_active(lruvec, gen))
 			lru += LRU_ACTIVE;
-		__update_lru_size(lruvec, lru, zone, delta);
+		update_lru_size(lruvec, lru, zone, delta);
 	}
 }
 
@@ -3899,8 +3899,8 @@ restart:
 			if (!delta)
 				continue;
 
-			__update_lru_size(lruvec, lru, zone, delta);
-			__update_lru_size(lruvec, lru + LRU_ACTIVE, zone, -delta);
+			update_lru_size(lruvec, lru, zone, delta);
+			update_lru_size(lruvec, lru + LRU_ACTIVE, zone, -delta);
 		}
 	}
 
@@ -4017,8 +4017,7 @@ static bool lruvec_is_reclaimable(struct lruvec *lruvec, struct scan_control *sc
 }
 
 /* to protect the working set of the last N jiffies */
-static unsigned long lru_gen_min_ttl __read_mostly = 5 * HZ; // 5000ms
-static int lru_gen_min_ttl_unsatisfied;
+static unsigned long lru_gen_min_ttl __read_mostly;
 
 static void lru_gen_age_node(struct pglist_data *pgdat, struct scan_control *sc)
 {
@@ -4822,9 +4821,7 @@ static int shrink_one(struct lruvec *lruvec, struct scan_control *sc)
 	if (!lruvec_is_sizable(lruvec, sc))
 		return seg != MEMCG_LRU_TAIL ? MEMCG_LRU_TAIL : MEMCG_LRU_YOUNG;
 
-	/* kswapd calculated protection in its top-down aging walk. */
-	if (!current_is_kswapd())
-		mem_cgroup_protection_path(NULL, memcg);
+	mem_cgroup_protection_path(NULL, memcg);
 
 	if (mem_cgroup_below_min(NULL, memcg))
 		return MEMCG_LRU_YOUNG;
@@ -4839,7 +4836,8 @@ static int shrink_one(struct lruvec *lruvec, struct scan_control *sc)
 
 	success = try_to_shrink_lruvec(lruvec, sc);
 
-	shrink_slab(sc->gfp_mask, pgdat->node_id, memcg, sc->priority);
+	if (mem_cgroup_disabled() || memcg_kmem_enabled())
+		shrink_slab(sc->gfp_mask, pgdat->node_id, memcg, sc->priority);
 
 	vmpressure(sc->gfp_mask, memcg, false, sc->nr_scanned - scanned,
 		   sc->nr_reclaimed - reclaimed);
@@ -4925,7 +4923,9 @@ static void lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc
 	struct reclaim_state *saved_state = current->reclaim_state;
 
 	VM_WARN_ON_ONCE(root_reclaim(sc));
-	VM_WARN_ON_ONCE(!sc->may_writepage || !sc->may_unmap);
+
+	if (!sc->may_writepage || !sc->may_unmap)
+		return;
 
 	/* The native 4.19 memcg reclaim entry has no walk-state owner. */
 	current->reclaim_state = &rs;
@@ -4942,6 +4942,8 @@ static void lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc
 	clear_mm_walk();
 
 	blk_finish_plug(&plug);
+	if (saved_state)
+		saved_state->reclaimed_slab += rs.reclaimed_slab;
 	current->reclaim_state = saved_state;
 }
 
@@ -5015,10 +5017,18 @@ static void lru_gen_shrink_node(struct pglist_data *pgdat, struct scan_control *
 	if (current_is_kswapd())
 		sc->nr_reclaimed = 0;
 
-	if (mem_cgroup_disabled())
+	if (mem_cgroup_disabled()) {
 		shrink_one(&pgdat->lruvec, sc);
-	else
+	} else {
 		shrink_many(pgdat, sc);
+#ifdef CONFIG_MEMCG
+		if (!memcg_kmem_enabled()) {
+			shrink_slab(sc->gfp_mask, pgdat->node_id,
+				    root_mem_cgroup, sc->priority);
+			flush_reclaim_state(sc);
+		}
+#endif
+	}
 
 	if (current_is_kswapd())
 		sc->nr_reclaimed += reclaimed;
@@ -5726,6 +5736,7 @@ static void shrink_node_memcg(struct pglist_data *pgdat, struct mem_cgroup *memc
 
 #ifdef CONFIG_MEMCG
 	if (lru_gen_enabled()) {
+		*lru_pages = 0;
 		lru_gen_shrink_lruvec(lruvec, sc);
 		return;
 	}
@@ -5952,7 +5963,7 @@ static bool shrink_node(pg_data_t *pgdat, struct scan_control *sc)
 
 		memcg = mem_cgroup_iter(root, NULL, &reclaim);
 		do {
-			unsigned long lru_pages;
+			unsigned long lru_pages = 0;
 			unsigned long reclaimed;
 			unsigned long scanned;
 
