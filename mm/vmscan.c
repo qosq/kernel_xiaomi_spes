@@ -4925,7 +4925,9 @@ static void lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc
 	struct reclaim_state *saved_state = current->reclaim_state;
 
 	VM_WARN_ON_ONCE(root_reclaim(sc));
-	VM_WARN_ON_ONCE(!sc->may_writepage || !sc->may_unmap);
+
+	if (!sc->may_writepage || !sc->may_unmap)
+		return;
 
 	/* The native 4.19 memcg reclaim entry has no walk-state owner. */
 	current->reclaim_state = &rs;
@@ -4942,6 +4944,8 @@ static void lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc
 	clear_mm_walk();
 
 	blk_finish_plug(&plug);
+	if (saved_state)
+		saved_state->reclaimed_slab += rs.reclaimed_slab;
 	current->reclaim_state = saved_state;
 }
 
@@ -5734,6 +5738,7 @@ static void shrink_node_memcg(struct pglist_data *pgdat, struct mem_cgroup *memc
 
 #ifdef CONFIG_MEMCG
 	if (lru_gen_enabled()) {
+		*lru_pages = 0;
 		lru_gen_shrink_lruvec(lruvec, sc);
 		return;
 	}
@@ -5960,7 +5965,7 @@ static bool shrink_node(pg_data_t *pgdat, struct scan_control *sc)
 
 		memcg = mem_cgroup_iter(root, NULL, &reclaim);
 		do {
-			unsigned long lru_pages;
+			unsigned long lru_pages = 0;
 			unsigned long reclaimed;
 			unsigned long scanned;
 
