@@ -1056,11 +1056,19 @@ static int fts_gpio_configure(struct fts_ts_data *data)
             goto err_irq_gpio_dir;
         }
 
+#if FTS_POWER_SOURCE_CUST_EN
+        ret = gpio_direction_output(data->pdata->reset_gpio, 0);
+        if (ret) {
+            FTS_ERROR("[GPIO]set_direction for reset gpio=0 failed");
+            goto err_reset_gpio_dir;
+        }
+#else
         ret = gpio_direction_output(data->pdata->reset_gpio, 1);
         if (ret) {
             FTS_ERROR("[GPIO]set_direction for reset gpio failed");
             goto err_reset_gpio_dir;
         }
+#endif
     }
 
     FTS_FUNC_EXIT();
@@ -1338,9 +1346,22 @@ static int fts_ts_probe_entry(struct fts_ts_data *ts_data)
 #endif
 
     ret = fts_get_ic_information(ts_data);
-    if (ret) {
-        FTS_ERROR("not focal IC, unregister driver");
-        goto err_irq_req;
+    if (ret < 0) {
+        FTS_ERROR("initial IC probe failed (%d), retrying after power cycle",
+                  ret);
+#if FTS_POWER_SOURCE_CUST_EN
+        fts_power_source_suspend(ts_data);
+        msleep(50);
+        fts_power_source_resume(ts_data);
+#endif
+#if (!FTS_CHIP_IDC)
+        fts_reset_proc(200);
+#endif
+        ret = fts_get_ic_information(ts_data);
+        if (ret < 0) {
+            FTS_ERROR("not focal IC, unregister driver");
+            goto err_power_init;
+        }
     }
 
     ret = fts_create_apk_debug_channel(ts_data);
