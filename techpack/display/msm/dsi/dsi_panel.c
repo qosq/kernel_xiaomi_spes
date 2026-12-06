@@ -3610,6 +3610,9 @@ error:
 
 void dsi_panel_put(struct dsi_panel *panel)
 {
+	if (!panel)
+		return;
+
 	drm_panel_remove(&panel->drm_panel);
 
 	/* free resources allocated for ESD check */

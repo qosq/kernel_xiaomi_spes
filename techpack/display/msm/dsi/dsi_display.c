@@ -3831,6 +3831,7 @@ static int dsi_display_res_init(struct dsi_display *display)
 			rc = PTR_ERR(ctrl->phy);
 			DSI_ERR("failed to get phy controller, rc=%d\n", rc);
 			dsi_ctrl_put(ctrl->ctrl);
+			ctrl->ctrl = NULL;
 			ctrl->phy = NULL;
 			goto error_ctrl_put;
 		}
@@ -3860,21 +3861,28 @@ static int dsi_display_res_init(struct dsi_display *display)
 	rc = dsi_display_parse_lane_map(display);
 	if (rc) {
 		DSI_ERR("Lane map not found, rc=%d\n", rc);
-		goto error_ctrl_put;
+		goto error_panel_put;
 	}
 
 	rc = dsi_display_clocks_init(display);
 	if (rc) {
 		DSI_ERR("Failed to parse clock data, rc=%d\n", rc);
-		goto error_ctrl_put;
+		goto error_panel_put;
 	}
 
 	return 0;
+error_panel_put:
+	if (display->panel) {
+		dsi_panel_put(display->panel);
+		display->panel = NULL;
+	}
 error_ctrl_put:
 	for (i = i - 1; i >= 0; i--) {
 		ctrl = &display->ctrl[i];
 		dsi_ctrl_put(ctrl->ctrl);
+		ctrl->ctrl = NULL;
 		dsi_phy_put(ctrl->phy);
+		ctrl->phy = NULL;
 	}
 	return rc;
 }
@@ -3891,12 +3899,20 @@ static int dsi_display_res_deinit(struct dsi_display *display)
 
 	display_for_each_ctrl(i, display) {
 		ctrl = &display->ctrl[i];
-		dsi_phy_put(ctrl->phy);
-		dsi_ctrl_put(ctrl->ctrl);
+		if (ctrl->phy) {
+			dsi_phy_put(ctrl->phy);
+			ctrl->phy = NULL;
+		}
+		if (ctrl->ctrl) {
+			dsi_ctrl_put(ctrl->ctrl);
+			ctrl->ctrl = NULL;
+		}
 	}
 
-	if (display->panel)
+	if (display->panel) {
 		dsi_panel_put(display->panel);
+		display->panel = NULL;
+	}
 
 	return rc;
 }
@@ -5546,7 +5562,8 @@ static void dsi_display_unbind(struct device *dev,
 			DSI_ERR("[%s] failed to deinit phy%d driver, rc=%d\n",
 			       display->name, i, rc);
 
-		display->ctrl->ctrl->dma_cmd_workq = NULL;
+		if (display_ctrl->ctrl)
+			display_ctrl->ctrl->dma_cmd_workq = NULL;
 		rc = dsi_ctrl_drv_deinit(display_ctrl->ctrl);
 		if (rc)
 			DSI_ERR("[%s] failed to deinit ctrl%d driver, rc=%d\n",
@@ -5722,7 +5739,7 @@ end:
 
 int dsi_display_dev_remove(struct platform_device *pdev)
 {
-	int rc = 0i, i = 0;
+	int rc = 0, i = 0;
 	struct dsi_display *display;
 	struct dsi_display_ctrl *ctrl;
 
@@ -5732,6 +5749,8 @@ int dsi_display_dev_remove(struct platform_device *pdev)
 	}
 
 	display = platform_get_drvdata(pdev);
+
+	component_del(&pdev->dev, &dsi_display_comp_ops);
 
 	/* decrement ref count */
 	of_node_put(display->panel_node);
@@ -5749,6 +5768,9 @@ int dsi_display_dev_remove(struct platform_device *pdev)
 	}
 
 	(void)_dsi_display_dev_deinit(display);
+
+	if (display->boot_disp)
+		display->boot_disp->disp = NULL;
 
 	platform_set_drvdata(pdev, NULL);
 	devm_kfree(&pdev->dev, display);

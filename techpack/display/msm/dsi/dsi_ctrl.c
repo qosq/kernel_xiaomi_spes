@@ -2146,6 +2146,9 @@ struct dsi_ctrl *dsi_ctrl_get(struct device_node *of_node)
  */
 void dsi_ctrl_put(struct dsi_ctrl *dsi_ctrl)
 {
+	if (!dsi_ctrl)
+		return;
+
 	mutex_lock(&dsi_ctrl->ctrl_lock);
 
 	if (dsi_ctrl->refcount == 0)

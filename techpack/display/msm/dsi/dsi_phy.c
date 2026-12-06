@@ -577,6 +577,9 @@ struct msm_dsi_phy *dsi_phy_get(struct device_node *of_node)
  */
 void dsi_phy_put(struct msm_dsi_phy *dsi_phy)
 {
+	if (!dsi_phy)
+		return;
+
 	mutex_lock(&dsi_phy->phy_lock);
 
 	if (dsi_phy->refcount == 0)
