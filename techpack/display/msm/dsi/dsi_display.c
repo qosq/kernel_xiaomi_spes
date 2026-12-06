@@ -6,6 +6,7 @@
 #include <linux/list.h>
 #include <linux/of.h>
 #include <linux/of_gpio.h>
+#include <linux/delay.h>
 #include <linux/err.h>
 #include <drm/drm_panel.h>
 
@@ -198,20 +199,30 @@ void dsi_rect_intersect(const struct dsi_rect *r1,
 	}
 }
 
+static u32 dsi_display_scale_backlight(struct dsi_panel *panel, u32 bl_lvl)
+{
+	u64 bl_temp;
+
+	bl_temp = (u64)bl_lvl * panel->bl_config.bl_scale / MAX_BL_SCALE_LEVEL;
+	bl_temp = bl_temp * panel->bl_config.bl_scale_sv / MAX_SV_BL_SCALE_LEVEL;
+	return (u32)bl_temp;
+}
+
 int dsi_display_set_backlight(struct drm_connector *connector,
 		void *display, u32 bl_lvl)
 {
 	struct dsi_display *dsi_display = display;
 	struct dsi_panel *panel;
-	u32 bl_scale, bl_scale_sv;
-	u64 bl_temp;
-	int rc = 0;
+	u32 bl_scale, bl_scale_sv, bl_temp;
+	int hbm_mode;
+	int rc = 0, clk_rc;
 
 	if (dsi_display == NULL || dsi_display->panel == NULL)
 		return -EINVAL;
 
 	panel = dsi_display->panel;
 
+	mutex_lock(&dsi_display->display_lock);
 	mutex_lock(&panel->panel_lock);
 	if (!dsi_panel_initialized(panel)) {
 		rc = -EINVAL;
@@ -222,13 +233,11 @@ int dsi_display_set_backlight(struct drm_connector *connector,
 
 	/* scale backlight */
 	bl_scale = panel->bl_config.bl_scale;
-	bl_temp = bl_lvl * bl_scale / MAX_BL_SCALE_LEVEL;
-
 	bl_scale_sv = panel->bl_config.bl_scale_sv;
-	bl_temp = (u32)bl_temp * bl_scale_sv / MAX_SV_BL_SCALE_LEVEL;
+	bl_temp = dsi_display_scale_backlight(panel, bl_lvl);
 
 	DSI_DEBUG("bl_scale = %u, bl_scale_sv = %u, bl_lvl = %u\n",
-		bl_scale, bl_scale_sv, (u32)bl_temp);
+		bl_scale, bl_scale_sv, bl_temp);
 	rc = dsi_display_clk_ctrl(dsi_display->dsi_clk_handle,
 			DSI_CORE_CLK, DSI_CLK_ON);
 	if (rc) {
@@ -237,20 +246,65 @@ int dsi_display_set_backlight(struct drm_connector *connector,
 		goto error;
 	}
 
-	rc = dsi_panel_set_backlight(panel, (u32)bl_temp);
+	rc = dsi_panel_set_backlight(panel, bl_temp);
 	if (rc)
 		DSI_ERR("unable to set backlight\n");
 
-	rc = dsi_display_clk_ctrl(dsi_display->dsi_clk_handle,
+	clk_rc = dsi_display_clk_ctrl(dsi_display->dsi_clk_handle,
 			DSI_CORE_CLK, DSI_CLK_OFF);
-	if (rc) {
+	if (clk_rc) {
 		DSI_ERR("[%s] failed to disable DSI core clocks, rc=%d\n",
-		       dsi_display->name, rc);
+		       dsi_display->name, clk_rc);
+		if (!rc)
+			rc = clk_rc;
 		goto error;
+	}
+
+	if (bl_lvl != 0 && atomic_cmpxchg(&dsi_display->display_enabled, 1, 0) == 1) {
+		hbm_mode = panel->hbm_mode;
+
+		mutex_unlock(&panel->panel_lock);
+		mutex_unlock(&dsi_display->display_lock);
+		usleep_range(1000, 1100);
+		mutex_lock(&dsi_display->display_lock);
+		mutex_lock(&panel->panel_lock);
+
+		if (!dsi_panel_initialized(panel) ||
+				panel->bl_config.bl_level != bl_lvl ||
+				panel->bl_config.bl_scale != bl_scale ||
+				panel->bl_config.bl_scale_sv != bl_scale_sv ||
+				panel->hbm_mode != hbm_mode)
+			goto error;
+
+		clk_rc = dsi_display_clk_ctrl(dsi_display->dsi_clk_handle,
+				DSI_CORE_CLK, DSI_CLK_ON);
+		if (clk_rc) {
+			DSI_ERR("[%s] failed to enable DSI core clocks, rc=%d\n",
+				dsi_display->name, clk_rc);
+			rc = clk_rc;
+			goto error;
+		}
+
+		rc = dsi_panel_set_backlight(panel, bl_temp);
+		if (rc)
+			DSI_ERR("unable to set backlight after display enabled\n");
+		else
+			DSI_INFO("set backlight after display enabled, bl_scale = %u, bl_scale_sv = %u, bl_lvl = %u\n",
+				       bl_scale, bl_scale_sv, bl_temp);
+
+		clk_rc = dsi_display_clk_ctrl(dsi_display->dsi_clk_handle,
+				DSI_CORE_CLK, DSI_CLK_OFF);
+		if (clk_rc) {
+			DSI_ERR("[%s] failed to disable DSI core clocks, rc=%d\n",
+				dsi_display->name, clk_rc);
+			if (!rc)
+				rc = clk_rc;
+		}
 	}
 
 error:
 	mutex_unlock(&panel->panel_lock);
+	mutex_unlock(&dsi_display->display_lock);
 	return rc;
 }
 
@@ -5031,21 +5085,37 @@ static ssize_t sysfs_hbm_read(struct device *dev,
 		struct device_attribute *attr, char *buf)
 {
 	struct dsi_display *display = dev_get_drvdata(dev);
-	if (!display->panel)
-		return 0;
+	struct dsi_panel *panel;
+	int hbm_mode;
 
-	return scnprintf(buf, PAGE_SIZE, "%d\n", display->panel->hbm_mode);
+	if (!display || !display->panel) {
+		DSI_ERR("Invalid display/panel\n");
+		return -EINVAL;
+	}
+
+	panel = display->panel;
+
+	dsi_panel_acquire_panel_lock(panel);
+	hbm_mode = panel->hbm_mode;
+	dsi_panel_release_panel_lock(panel);
+
+	return scnprintf(buf, PAGE_SIZE, "%d\n", hbm_mode);
 }
 
 static ssize_t sysfs_hbm_write(struct device *dev,
 	    struct device_attribute *attr, const char *buf, size_t count)
 {
 	struct dsi_display *display = dev_get_drvdata(dev);
-	int ret, hbm_mode;
-	int bl_lvl_before_hbm = display->panel->bl_config.bl_level;
+	struct dsi_panel *panel;
+	u32 cached_bl_level;
+	bool switch_off = false;
+	int hbm_mode;
+	int ret = 0, clk_rc;
 
-	if (!display->panel)
+	if (!display || !display->panel) {
+		DSI_ERR("Invalid display/panel\n");
 		return -EINVAL;
+	}
 
 	ret = kstrtoint(buf, 10, &hbm_mode);
 	if (ret) {
@@ -5053,40 +5123,57 @@ static ssize_t sysfs_hbm_write(struct device *dev,
 		return ret;
 	}
 
-	mutex_lock(&display->display_lock);
+	if (hbm_mode < 0 || hbm_mode > 3) {
+		DSI_ERR("invalid hbm_mode %d\n", hbm_mode);
+		return -EINVAL;
+	}
 
-	display->panel->hbm_mode = hbm_mode;
-	if (!dsi_panel_initialized(display->panel))
-		goto error;
+	panel = display->panel;
+
+	mutex_lock(&display->display_lock);
+	dsi_panel_acquire_panel_lock(panel);
+	if (!dsi_panel_initialized(panel)) {
+		ret = -EINVAL;
+		goto out_unlock;
+	}
+
+	cached_bl_level = dsi_display_scale_backlight(panel,
+			panel->bl_config.bl_level);
+	switch_off = (panel->hbm_mode > 0 && hbm_mode == 0);
 
 	ret = dsi_display_clk_ctrl(display->dsi_clk_handle,
 			DSI_CORE_CLK, DSI_CLK_ON);
 	if (ret) {
 		DSI_ERR("[%s] failed to enable DSI core clocks, rc=%d\n",
 		       display->name, ret);
-		goto error;
+		goto out_unlock;
 	}
 
-	ret = dsi_panel_apply_hbm_mode(display->panel);
-	if (ret)
-		DSI_ERR("unable to set hbm mode\n");
-
-	if (hbm_mode == 0) {
-		/* hbm off cmd in k7-38-0c-0a-fhdp sets brightness to an
-		 * arbitrary value; setting it to the right value needs to be done
-		 * separately */
-		dsi_panel_set_backlight(display->panel,bl_lvl_before_hbm);
-	}
-
-	ret = dsi_display_clk_ctrl(display->dsi_clk_handle,
-			DSI_CORE_CLK, DSI_CLK_OFF);
+	ret = dsi_panel_apply_hbm_mode_locked(panel, hbm_mode);
 	if (ret) {
-		DSI_ERR("[%s] failed to disable DSI core clocks, rc=%d\n",
-		       display->name, ret);
-		goto error;
+		DSI_ERR("unable to set hbm mode, ret=%d\n", ret);
+	} else {
+		panel->hbm_mode = hbm_mode;
+		if (switch_off) {
+			ret = dsi_panel_set_backlight(panel, cached_bl_level);
+			if (ret)
+				DSI_ERR("failed to restore backlight, ret=%d\n", ret);
+		}
 	}
-error:
+
+	clk_rc = dsi_display_clk_ctrl(display->dsi_clk_handle,
+			DSI_CORE_CLK, DSI_CLK_OFF);
+	if (clk_rc) {
+		DSI_ERR("[%s] failed to disable DSI core clocks, rc=%d\n",
+		       display->name, clk_rc);
+		if (!ret)
+			ret = clk_rc;
+	}
+
+out_unlock:
+	dsi_panel_release_panel_lock(panel);
 	mutex_unlock(&display->display_lock);
+
 	return ret == 0 ? count : ret;
 }
 
@@ -5703,6 +5790,7 @@ int dsi_display_dev_probe(struct platform_device *pdev)
 	display->panel_node = panel_node;
 	display->pdev = pdev;
 	display->boot_disp = boot_disp;
+	atomic_set(&display->display_enabled, 0);
 
 	dsi_display_parse_cmdline_topology(display, index);
 
@@ -7870,7 +7958,6 @@ int dsi_display_enable(struct dsi_display *display)
 {
 	int rc = 0;
 	struct dsi_display_mode *mode;
-	struct drm_connector *connector = NULL;
 
 	if (!display || !display->panel) {
 		DSI_ERR("Invalid params\n");
@@ -7966,11 +8053,7 @@ int dsi_display_enable(struct dsi_display *display)
 		goto error_disable_panel;
 	}
 
-	rc = dsi_display_set_backlight(connector, display,
-				       display->panel->bl_config.bl_level);
-	if (rc)
-		pr_warn("[%s]failed to restore previous brightness, rc=%d\n",
-			display->name, rc);
+	atomic_set(&display->display_enabled, 1);
 
 	goto error;
 
@@ -8116,6 +8199,7 @@ int dsi_display_disable(struct dsi_display *display)
 			DSI_ERR("[%s] failed to disable DSI panel, rc=%d\n",
 				display->name, rc);
 	}
+	atomic_set(&display->display_enabled, 0);
 	mutex_unlock(&display->display_lock);
 	SDE_EVT32(SDE_EVTLOG_FUNC_EXIT);
 	return rc;
