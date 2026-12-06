@@ -1473,7 +1473,29 @@ static int fts_ts_probe_entry(struct fts_ts_data *ts_data)
 err_class_create:
 	class_destroy(ts_data->fts_tp_class);
 	ts_data->fts_tp_class = NULL;
+    if (drm_unregister_client(&ts_data->drm_notif))
+        FTS_ERROR("Error occurred while unregistering drm_notifier.\n");
+    if (ts_data->ts_workqueue) {
+        cancel_work_sync(&ts_data->resume_work);
+        cancel_work_sync(&ts_data->suspend_work);
+    }
+    fts_fwupg_exit(ts_data);
+    if (ts_data->irq > 0)
+        free_irq(ts_data->irq, ts_data);
 err_irq_req:
+#if FTS_ESDCHECK_EN
+    fts_esdcheck_exit(ts_data);
+#endif
+#if FTS_TEST_EN
+    fts_test_exit(ts_data);
+#endif
+    fts_gesture_exit(ts_data);
+    fts_ex_mode_exit(ts_data);
+#if FTS_POINT_REPORT_CHECK_EN
+    fts_point_report_check_exit(ts_data);
+#endif
+    fts_remove_sysfs(ts_data);
+    fts_release_apk_debug_channel(ts_data);
 #if FTS_POWER_SOURCE_CUST_EN
 err_power_init:
     fts_power_source_exit(ts_data);
@@ -1503,36 +1525,41 @@ static int fts_ts_remove_entry(struct fts_ts_data *ts_data)
 {
     FTS_FUNC_ENTER();
 
-#if FTS_POINT_REPORT_CHECK_EN
-    fts_point_report_check_exit(ts_data);
-#endif
+    if (drm_unregister_client(&ts_data->drm_notif))
+        FTS_ERROR("Error occurred while unregistering drm_notifier.\n");
 
-    fts_release_apk_debug_channel(ts_data);
-
-    fts_remove_sysfs(ts_data);
-    fts_ex_mode_exit(ts_data);
+    if (ts_data->ts_workqueue) {
+        cancel_work_sync(&ts_data->resume_work);
+        cancel_work_sync(&ts_data->suspend_work);
+    }
 
     fts_fwupg_exit(ts_data);
+    fts_remove_sysfs(ts_data);
+    fts_release_apk_debug_channel(ts_data);
 
-#if FTS_TEST_EN
-    fts_test_exit(ts_data);
-#endif
+    if (ts_data->irq > 0)
+        free_irq(ts_data->irq, ts_data);
 
 #if FTS_ESDCHECK_EN
     fts_esdcheck_exit(ts_data);
 #endif
 
-    fts_gesture_exit(ts_data);
-    fts_bus_exit(ts_data);
+#if FTS_TEST_EN
+    fts_test_exit(ts_data);
+#endif
 
-    free_irq(ts_data->irq, ts_data);
+#if FTS_POINT_REPORT_CHECK_EN
+    fts_point_report_check_exit(ts_data);
+#endif
+
+    fts_ex_mode_exit(ts_data);
+    fts_gesture_exit(ts_data);
+
     input_unregister_device(ts_data->input_dev);
+    fts_bus_exit(ts_data);
 
     if (ts_data->ts_workqueue)
         destroy_workqueue(ts_data->ts_workqueue);
-
-    if (drm_unregister_client(&ts_data->drm_notif))
-        FTS_ERROR("Error occurred while unregistering drm_notifier.\n");
 
     if (gpio_is_valid(ts_data->pdata->reset_gpio))
         gpio_free(ts_data->pdata->reset_gpio);
