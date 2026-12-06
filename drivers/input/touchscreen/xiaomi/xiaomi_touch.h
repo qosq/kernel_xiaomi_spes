@@ -4,24 +4,20 @@
 #include <linux/init.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
-#include <linux/wait.h>
 #include <linux/types.h>
 #include <linux/ioctl.h>
 #include <linux/miscdevice.h>
 #include <linux/proc_fs.h>
 #include <linux/uaccess.h>
 #include <linux/debugfs.h>
-#include <linux/device.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_device.h>
 #include <linux/platform_device.h>
-#include <linux/wait.h>
 #include <linux/poll.h>
 #include <linux/slab.h>
 /*CUR,DEFAULT,MIN,MAX*/
 #define VALUE_TYPE_SIZE 6
-#define VALUE_GRIP_SIZE 9
 enum MODE_CMD {
 	SET_CUR_VALUE = 0,
 	GET_CUR_VALUE,
@@ -65,8 +61,6 @@ struct xiaomi_touch {
 	struct attribute_group attrs;
 	struct mutex  mutex;
 	struct mutex  palm_mutex;
-	struct mutex  psensor_mutex;
-	wait_queue_head_t 	wait_queue;
 };
 struct xiaomi_touch_pdata{
 	struct xiaomi_touch *device;
