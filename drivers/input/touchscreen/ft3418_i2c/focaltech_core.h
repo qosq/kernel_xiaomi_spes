@@ -140,11 +140,11 @@ struct ftxxxx_proc {
 };
 
 struct fts_ts_platform_data {
-	u32 avdd_gpio;
+	int avdd_gpio;
 	u32 avdd_gpio_flags;
-    u32 irq_gpio;
+    int irq_gpio;
     u32 irq_gpio_flags;
-    u32 reset_gpio;
+    int reset_gpio;
     u32 reset_gpio_flags;
     bool have_key;
     u32 key_number;
@@ -197,6 +197,7 @@ struct fts_ts_data {
     bool fw_loading;
     bool irq_disabled;
     bool power_disabled;
+    bool avdd_requested;
     bool glove_mode;
     bool cover_mode;
     bool charger_mode;
@@ -213,7 +214,6 @@ struct fts_ts_data {
     int key_state;
     int touch_point;
     int point_num;
-    struct regulator *vdd;
     struct regulator *vcc_i2c;
 #if FTS_PINCTRL_EN
     struct pinctrl *pinctrl;
@@ -226,9 +226,7 @@ struct fts_ts_data {
 #ifdef CONFIG_TOUCHSCREEN_XIAOMI_TOUCHFEATURE
     u8 palm_sensor_switch;
     bool palm_sensor_changed;
-    bool gamemode_enabled;
 #endif
-	struct mutex reg_lock;
 	struct device *fts_touch_dev;
 	struct class *fts_tp_class;
 };
