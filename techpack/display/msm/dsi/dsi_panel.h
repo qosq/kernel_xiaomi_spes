@@ -179,7 +179,7 @@ struct drm_panel_esd_config {
 	u32 groups;
 	int esd_err_irq_gpio;
 	int esd_err_irq;
-	int esd_err_irq_flags;
+	unsigned long esd_err_irq_flags;
 };
 
 struct dsi_panel {

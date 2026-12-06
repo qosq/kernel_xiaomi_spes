@@ -486,6 +486,11 @@ struct sde_connector {
 
 	bool last_cmd_tx_sts;
 	bool hdr_capable;
+
+	int esd_irq;
+	bool esd_irq_registered;
+	atomic_t esd_irq_enabled;
+	atomic_t esd_pending;
 };
 
 /**
