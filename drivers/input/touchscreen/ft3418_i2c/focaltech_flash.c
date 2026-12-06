@@ -1104,6 +1104,7 @@ static int fts_flash_read_buf(u32 saddr, u8 *buf, u32 len)
 int fts_flash_read(u32 addr, u8 *buf, u32 len)
 {
     int ret = 0;
+    int reset_ret = 0;
 
     FTS_INFO("***********read flash***********");
     if ((NULL == buf) || (0 == len)) {
@@ -1125,9 +1126,11 @@ int fts_flash_read(u32 addr, u8 *buf, u32 len)
 
 read_flash_err:
     /* reset to normal boot */
-    ret = fts_fwupg_reset_in_boot();
-    if (ret < 0) {
+    reset_ret = fts_fwupg_reset_in_boot();
+    if (reset_ret < 0) {
         FTS_ERROR("reset to normal boot fail");
+        if (!ret)
+            ret = reset_ret;
     }
     return ret;
 }
@@ -1161,7 +1164,13 @@ static int fts_read_file(char *file_name, u8 **file_buf)
     inode = filp->f_dentry->d_inode;
 #endif
 
-    file_len = inode->i_size;
+    file_len = i_size_read(inode);
+    if (file_len <= 0 || file_len > FTS_MAX_LEN_FILE) {
+        FTS_ERROR("invalid file len(%lld)", file_len);
+        filp_close(filp, NULL);
+        return -EINVAL;
+    }
+
     *file_buf = (u8 *)vmalloc(file_len);
     if (NULL == *file_buf) {
         FTS_ERROR("file buf malloc fail");
@@ -1172,11 +1181,21 @@ static int fts_read_file(char *file_name, u8 **file_buf)
     set_fs(KERNEL_DS);
     pos = 0;
     ret = vfs_read(filp, *file_buf, file_len , &pos);
-    if (ret < 0)
-        FTS_ERROR("read file fail");
-    FTS_INFO("file len:%d read len:%d pos:%d", (u32)file_len, ret, (u32)pos);
     filp_close(filp, NULL);
     set_fs(old_fs);
+    if (ret < 0) {
+        FTS_ERROR("read file fail, ret=%d", ret);
+        vfree(*file_buf);
+        *file_buf = NULL;
+        return ret;
+    }
+    if (ret != file_len) {
+        FTS_ERROR("short read file, ret=%d, file_len=%lld", ret, file_len);
+        vfree(*file_buf);
+        *file_buf = NULL;
+        return -EIO;
+    }
+    FTS_INFO("file len:%d read len:%d pos:%d", (u32)file_len, ret, (u32)pos);
 
     return ret;
 }
@@ -1471,8 +1490,8 @@ static int fts_param_get_ver_in_host(struct fts_upgrade *upg, u8 *ver)
         return -EINVAL;
     }
 
-    if (upg->fw_length < upg->func->paramcfgveroff) {
-        FTS_ERROR("fw len(%x) < paramcfg ver offset(%x)",
+    if (upg->fw_length <= upg->func->paramcfgveroff) {
+        FTS_ERROR("fw len(%x) <= paramcfg ver offset(%x)",
                   upg->fw_length, upg->func->paramcfgveroff);
         return -EINVAL;
     }
@@ -1638,8 +1657,8 @@ static int fts_fwupg_get_ver_in_host(struct fts_upgrade *upg, u8 *ver)
         return -EINVAL;
     }
 
-    if (upg->fw_length < upg->func->fwveroff) {
-        FTS_ERROR("fw len(0x%0x) < fw ver offset(0x%x)",
+    if (upg->fw_length <= upg->func->fwveroff) {
+        FTS_ERROR("fw len(0x%0x) <= fw ver offset(0x%x)",
                   upg->fw_length, upg->func->fwveroff);
         return -EINVAL;
     }

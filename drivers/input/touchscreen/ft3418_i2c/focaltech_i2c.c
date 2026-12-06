@@ -73,6 +73,7 @@ int fts_read(u8 *cmd, u32 cmdlen, u8 *data, u32 datalen)
 
     /* must have data when read */
     if (!ts_data || !ts_data->client || !data || !datalen
+        || (!cmd && cmdlen)
         || (datalen >= I2C_BUF_LENGTH) || (cmdlen >= I2C_BUF_LENGTH)) {
         FTS_ERROR("fts_data/client/cmdlen(%d)/data/datalen(%d) is invalid",
                   cmdlen, datalen);
@@ -82,7 +83,6 @@ int fts_read(u8 *cmd, u32 cmdlen, u8 *data, u32 datalen)
     mutex_lock(&ts_data->bus_lock);
     memset(&msg_list[0], 0, sizeof(struct i2c_msg));
     memset(&msg_list[1], 0, sizeof(struct i2c_msg));
-    memcpy(ts_data->bus_tx_buf, cmd, cmdlen);
     msg_list[0].addr = ts_data->client->addr;
     msg_list[0].flags = 0;
     msg_list[0].len = cmdlen;
@@ -92,6 +92,7 @@ int fts_read(u8 *cmd, u32 cmdlen, u8 *data, u32 datalen)
     msg_list[1].len = datalen;
     msg_list[1].buf = ts_data->bus_rx_buf;
     if (cmd && cmdlen) {
+        memcpy(ts_data->bus_tx_buf, cmd, cmdlen);
         msg = &msg_list[0];
         msg_num = 2;
     } else {
@@ -171,6 +172,7 @@ int fts_bus_init(struct fts_ts_data *ts_data)
     ts_data->bus_rx_buf = kzalloc(I2C_BUF_LENGTH, GFP_KERNEL);
     if (NULL == ts_data->bus_rx_buf) {
         FTS_ERROR("failed to allocate memory for bus_rx_buf");
+        kfree_safe(ts_data->bus_tx_buf);
         return -ENOMEM;
     }
     FTS_FUNC_EXIT();

@@ -103,7 +103,7 @@ static int fts_ft5452_upgrade(u8 *buf, u32 len)
     ret = fts_write(wbuf, 1);
     if (ret < 0) {
         FTS_ERROR("ecc init cmd write fail");
-        return ret;
+        goto fw_reset;
     }
 
     /* send commond to start checksum */
@@ -120,7 +120,7 @@ static int fts_ft5452_upgrade(u8 *buf, u32 len)
     ret = fts_write(wbuf, 7);
     if (ret < 0) {
         FTS_ERROR("ecc calc cmd write fail");
-        return ret;
+        goto fw_reset;
     }
 
     msleep(len / 256);
@@ -136,13 +136,17 @@ static int fts_ft5452_upgrade(u8 *buf, u32 len)
         }
         msleep(FTS_RETRIES_DELAY_ECC_CAL);
     }
+    if (i >= FTS_RETRIES_ECC_CAL) {
+        FTS_ERROR("ecc calc timeout");
+        goto fw_reset;
+    }
 
     /* read out check sum */
     wbuf[0] = FTS_CMD_ECC_READ;
     ret = fts_read(wbuf, 1, reg_val, 1);
     if (ret < 0) {
         FTS_ERROR( "ecc read cmd write fail");
-        return ret;
+        goto fw_reset;
     }
     ecc_in_tp = reg_val[0];
 
