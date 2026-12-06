@@ -587,6 +587,7 @@ static int _sde_connector_update_bl_scale(struct sde_connector *c_conn)
 {
 	struct dsi_display *dsi_display;
 	struct dsi_backlight_config *bl_config;
+	u32 bl_level;
 	int rc = 0;
 
 	if (!c_conn) {
@@ -604,8 +605,10 @@ static int _sde_connector_update_bl_scale(struct sde_connector *c_conn)
 
 	bl_config = &dsi_display->panel->bl_config;
 
+	dsi_panel_acquire_panel_lock(dsi_display->panel);
 	if (!c_conn->allow_bl_update) {
 		c_conn->unset_bl_level = bl_config->bl_level;
+		dsi_panel_release_panel_lock(dsi_display->panel);
 		return 0;
 	}
 
@@ -617,11 +620,14 @@ static int _sde_connector_update_bl_scale(struct sde_connector *c_conn)
 	bl_config->bl_scale_sv = c_conn->bl_scale_sv > MAX_SV_BL_SCALE_LEVEL ?
 			MAX_SV_BL_SCALE_LEVEL : c_conn->bl_scale_sv;
 
+	bl_level = bl_config->bl_level;
 	SDE_DEBUG("bl_scale = %u, bl_scale_sv = %u, bl_level = %u\n",
 		bl_config->bl_scale, bl_config->bl_scale_sv,
-		bl_config->bl_level);
+		bl_level);
+	dsi_panel_release_panel_lock(dsi_display->panel);
+
 	rc = c_conn->ops.set_backlight(&c_conn->base,
-			dsi_display, bl_config->bl_level);
+			dsi_display, bl_level);
 	c_conn->unset_bl_level = 0;
 
 	return rc;
@@ -894,12 +900,18 @@ void sde_connector_helper_bridge_disable(struct drm_connector *connector)
 	sde_connector_schedule_status_work(connector, false);
 
 	if (c_conn->bl_device) {
-		c_conn->bl_device->props.power = FB_BLANK_POWERDOWN;
-		c_conn->bl_device->props.state |= BL_CORE_FBBLANK;
-		backlight_update_status(c_conn->bl_device);
-	}
+		struct backlight_device *bd = c_conn->bl_device;
 
-	c_conn->allow_bl_update = false;
+		mutex_lock(&bd->update_lock);
+		bd->props.power = FB_BLANK_POWERDOWN;
+		bd->props.state |= BL_CORE_FBBLANK;
+		if (bd->ops && bd->ops->update_status)
+			bd->ops->update_status(bd);
+		c_conn->allow_bl_update = false;
+		mutex_unlock(&bd->update_lock);
+	} else {
+		c_conn->allow_bl_update = false;
+	}
 }
 
 void sde_connector_helper_bridge_enable(struct drm_connector *connector)
@@ -923,12 +935,19 @@ void sde_connector_helper_bridge_enable(struct drm_connector *connector)
 				BL_UPDATE_DELAY_UNTIL_FIRST_FRAME)
 		sde_encoder_wait_for_event(c_conn->encoder,
 				MSM_ENC_TX_COMPLETE);
-	c_conn->allow_bl_update = true;
 
 	if (c_conn->bl_device) {
-		c_conn->bl_device->props.power = FB_BLANK_UNBLANK;
-		c_conn->bl_device->props.state &= ~BL_CORE_FBBLANK;
-		backlight_update_status(c_conn->bl_device);
+		struct backlight_device *bd = c_conn->bl_device;
+
+		mutex_lock(&bd->update_lock);
+		bd->props.power = FB_BLANK_UNBLANK;
+		bd->props.state &= ~BL_CORE_FBBLANK;
+		c_conn->allow_bl_update = true;
+		if (bd->ops && bd->ops->update_status)
+			bd->ops->update_status(bd);
+		mutex_unlock(&bd->update_lock);
+	} else {
+		c_conn->allow_bl_update = true;
 	}
 	c_conn->panel_dead = false;
 }

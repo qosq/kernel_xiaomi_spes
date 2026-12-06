@@ -371,6 +371,6 @@ void dsi_set_backlight_control(struct dsi_panel *panel,
 
 #endif
 
-int dsi_panel_apply_hbm_mode(struct dsi_panel *panel);
+int dsi_panel_apply_hbm_mode_locked(struct dsi_panel *panel, int hbm_mode);
 
 #endif /* _DSI_PANEL_H_ */
