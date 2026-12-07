@@ -2551,8 +2551,9 @@ static int _sde_encoder_rc_stop(struct drm_encoder *drm_enc,
 {
 	int ret = 0;
 
-	/* cancel vsync event work and timer */
+	/* cancel vsync event work, esd trigger work, and timer */
 	kthread_cancel_work_sync(&sde_enc->vsync_event_work);
+	kthread_cancel_work_sync(&sde_enc->esd_trigger_work);
 	if (sde_enc->disp_info.intf_type == DRM_MODE_CONNECTOR_DSI)
 		del_timer_sync(&sde_enc->vsync_event_timer);
 
@@ -2588,6 +2589,8 @@ static int _sde_encoder_rc_stop(struct drm_encoder *drm_enc,
 
 end:
 	mutex_unlock(&sde_enc->rc_lock);
+	/* cancel any delayed_off_work armed before PRE_OFF/IRQ disable */
+	_sde_encoder_rc_cancel_delayed(sde_enc, sw_event);
 	return ret;
 }
 
@@ -3351,6 +3354,8 @@ static void sde_encoder_off_work(struct kthread_work *work)
 	SDE_ATRACE_END("sde_encoder_off_work");
 }
 
+static void sde_encoder_esd_trigger_work_handler(struct kthread_work *work);
+
 static void sde_encoder_virt_enable(struct drm_encoder *drm_enc)
 {
 	struct sde_encoder_virt *sde_enc = NULL;
@@ -3398,14 +3403,25 @@ static void sde_encoder_virt_enable(struct drm_encoder *drm_enc)
 
 	_sde_encoder_input_handler_register(drm_enc);
 
-	if ((drm_enc->crtc && drm_enc->crtc->state &&
-			drm_enc->crtc->state->connectors_changed &&
-			sde_encoder_in_clone_mode(drm_enc)) ||
-			!(msm_is_mode_seamless_vrr(cur_mode)
-			|| msm_is_mode_seamless_dms(cur_mode)
-			|| msm_is_mode_seamless_dyn_clk(cur_mode)))
-		kthread_init_delayed_work(&sde_enc->delayed_off_work,
-			sde_encoder_off_work);
+	{
+		struct msm_drm_private *priv = drm_enc->dev->dev_private;
+		struct kthread_worker *target_worker =
+			(sde_enc->crtc &&
+			 sde_enc->crtc->index < ARRAY_SIZE(priv->disp_thread)) ?
+			&priv->disp_thread[sde_enc->crtc->index].worker : NULL;
+		struct kthread_worker *cur_worker =
+			READ_ONCE(sde_enc->delayed_off_work.work.worker);
+
+		if (target_worker && cur_worker && cur_worker != target_worker) {
+			kthread_cancel_work_sync(&sde_enc->esd_trigger_work);
+			_sde_encoder_rc_cancel_delayed(sde_enc,
+					SDE_ENC_RC_EVENT_KICKOFF);
+			kthread_init_delayed_work(&sde_enc->delayed_off_work,
+					sde_encoder_off_work);
+			kthread_init_work(&sde_enc->esd_trigger_work,
+					sde_encoder_esd_trigger_work_handler);
+		}
+	}
 
 	ret = sde_encoder_resource_control(drm_enc, SDE_ENC_RC_EVENT_KICKOFF);
 	if (ret) {
