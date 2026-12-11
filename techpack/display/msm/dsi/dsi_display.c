@@ -7071,7 +7071,9 @@ int dsi_display_set_mode(struct dsi_display *display,
 		goto error;
 	}
 
-	if (dsi_panel_initialized(display->panel))
+	if (dsi_panel_initialized(display->panel) &&
+	    !((adj_mode.dsi_mode_flags & DSI_MODE_FLAG_VRR) &&
+	      adj_mode.timing.refresh_rate == 90))
 		dsi_set_backlight_control(display->panel, &adj_mode);
 
 	DSI_INFO("mdp_transfer_time_us=%d us\n",
@@ -8003,6 +8005,8 @@ int dsi_display_post_enable(struct dsi_display *display)
 			DSI_ERR("[%s] panel post-enable failed, rc=%d\n",
 				display->name, rc);
 	}
+
+	dsi_set_backlight_control(display->panel, display->panel->cur_mode);
 
 	/* remove the clk vote for CMD mode panels */
 	if (display->config.panel_mode == DSI_OP_CMD_MODE)
