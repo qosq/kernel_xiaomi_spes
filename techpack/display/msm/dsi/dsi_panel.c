@@ -4663,20 +4663,30 @@ int dsi_panel_enable(struct dsi_panel *panel)
 	mutex_lock(&panel->panel_lock);
 
 	rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_ON);
-	if (rc)
+	if (rc) {
 		DSI_ERR("[%s] failed to send DSI_CMD_SET_ON cmds, rc=%d\n",
 		       panel->name, rc);
-	else
+	} else {
+		struct dsi_display_mode *cur_mode = panel->cur_mode;
+		struct dsi_display_mode_priv_info *priv_info;
+
 		panel->panel_initialized = true;
-	DSI_INFO("[%s]: dsi panel send DSI_CMD_SET_ON\n", __func__);
-	if (panel->cur_mode->timing.refresh_rate == 90) {
-		rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_DISP_BC_90HZ);
-		if (rc)
-			DSI_ERR("[%s][%s] failed to send DSI_CMD_SET_DISP_BC_90HZ cmd, rc=%d\n",
-					__func__, panel->name, rc);
-		else {
-			panel->dsi_refresh_flag = 90;
-			DSI_INFO("%s: refresh_rate = %d\n", __func__, panel->cur_mode->timing.refresh_rate);
+		DSI_INFO("[%s]: dsi panel send DSI_CMD_SET_ON\n", __func__);
+		priv_info = cur_mode ? cur_mode->priv_info : NULL;
+		if (priv_info && cur_mode->timing.refresh_rate == 90 &&
+		    priv_info->cmd_sets[DSI_CMD_SET_DISP_BC_90HZ].count) {
+			int bc_rc;
+
+			bc_rc = dsi_panel_tx_cmd_set(panel,
+						     DSI_CMD_SET_DISP_BC_90HZ);
+			if (bc_rc) {
+				DSI_ERR("[%s][%s] failed to send DSI_CMD_SET_DISP_BC_90HZ cmd, rc=%d\n",
+					__func__, panel->name, bc_rc);
+			} else {
+				panel->dsi_refresh_flag = 90;
+				DSI_INFO("%s: refresh_rate = %d\n", __func__,
+					 cur_mode->timing.refresh_rate);
+			}
 		}
 	}
 	mutex_unlock(&panel->panel_lock);
@@ -4858,7 +4868,10 @@ void dsi_set_backlight_control(struct dsi_panel *panel,
 			panel->dsi_refresh_flag = 60;
 			DSI_INFO("%s: refresh_rate = %d\n", __func__, adj_mode->timing.refresh_rate);
 		}
+	} else {
+		goto out;
 	}
+out:
 	mutex_unlock(&panel->panel_lock);
 
 	return;
