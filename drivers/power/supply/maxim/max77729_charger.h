@@ -364,6 +364,7 @@ typedef struct max77729_charger_platform_data {
 
 struct max77729_charger_data {
 	struct device           *dev;
+	struct max77729_dev     *max77729;
 	struct i2c_client       *i2c;
 	struct i2c_client       *pmic_i2c;
 	struct i2c_client       *fg_i2c;
@@ -403,6 +404,7 @@ struct max77729_charger_data {
 	/* mutex */
 	struct mutex            charger_mutex;
 	struct mutex            mode_mutex;
+	struct mutex            aicl_lock;
 
 	/* wakelock */
 	struct wakeup_source *chgin_ws;
@@ -459,6 +461,7 @@ struct max77729_charger_data {
 	int misalign_cnt;
 	long tmr_chgoff;
 	int batt_notify_count;
+	int usb_notify_count;
 
 	max77729_charger_platform_data_t *pdata;
 };

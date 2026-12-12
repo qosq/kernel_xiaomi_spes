@@ -1421,6 +1421,7 @@ int max77729_fg_alert_init(struct max77729_fuelgauge_data *fuelgauge, int soc, i
 	int read_data = 0;
 
 	fuelgauge->is_fuel_alerted = false;
+	fuelgauge->fuel_alert_pending = false;
 
 	/* Using RepSOC */
 	if (max77729_bulk_read(fuelgauge->i2c, MISCCFG_REG, 2, misccgf_data) < 0) {
@@ -1617,10 +1618,12 @@ bool max77729_fg_fuelalert_init(struct max77729_fuelgauge_data *fuelgauge,
 void max77729_fg_fuelalert_set(struct max77729_fuelgauge_data *fuelgauge,
 			       int enable)
 {
-	u8 config_data[2], status_data[2];
+	u8 config_data[2] = { 0 }, status_data[2] = { 0 };
 
-	if (max77729_bulk_read(fuelgauge->i2c, CONFIG_REG, 2, config_data) < 0)
+	if (max77729_bulk_read(fuelgauge->i2c, CONFIG_REG, 2, config_data) < 0) {
 		pr_err("%s: Failed to read CONFIG_REG\n", __func__);
+		return;
+	}
 
 	if (enable)
 		config_data[0] |= ALERT_EN;
@@ -1632,8 +1635,10 @@ void max77729_fg_fuelalert_set(struct max77729_fuelgauge_data *fuelgauge,
 	if (max77729_bulk_write(fuelgauge->i2c, CONFIG_REG, 2, config_data) < 0)
 		pr_info("%s: Failed to write CONFIG_REG\n", __func__);
 
-	if (max77729_bulk_read(fuelgauge->i2c, STATUS_REG, 2, status_data) < 0)
+	if (max77729_bulk_read(fuelgauge->i2c, STATUS_REG, 2, status_data) < 0) {
 		pr_err("%s: Failed to read STATUS_REG\n", __func__);
+		return;
+	}
 
 	if (status_data[0] & 0x80){
 		struct power_supply *psy_batt;
@@ -2256,15 +2261,16 @@ static int max77729_fg_get_property(struct power_supply *psy,
 
 		val->intval /= 10;
 
-		if(fuelgauge->is_fuel_alerted){
-			if(fuelgauge->info.soc  <= 100)
+		mutex_lock(&fuelgauge->fg_lock);
+		if (fuelgauge->is_fuel_alerted && !fuelgauge->fuel_alert_pending) {
+			if (fuelgauge->info.soc <= 100)
 				max77729_fg_fuelalert_init(fuelgauge,
 						fuelgauge->pdata->fuel_alert_soc, 3400);
 			else
 				max77729_fg_fuelalert_init(fuelgauge,
 						fuelgauge->pdata->fuel_alert_soc, 2800);
-
 		}
+		mutex_unlock(&fuelgauge->fg_lock);
 		max77729_get_fuelgauge_value(fuelgauge, FG_TEMPERATURE);
 
 		if (fuelgauge->shutdown_delay_enable) {
@@ -2314,9 +2320,12 @@ static int max77729_fg_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_ENERGY_FULL:
 		{
 			int fullcap = max77729_get_fuelgauge_value(fuelgauge, FG_FULLCAPNOM);
+			int denom = fuelgauge->battery_data->Capacity * fuelgauge->fg_resistor / 2;
 
-			val->intval = fullcap * 100 /
-				(fuelgauge->battery_data->Capacity * fuelgauge->fg_resistor / 2);
+			if (denom <= 0)
+				return -ENODATA;
+
+			val->intval = fullcap * 100 / denom;
 			/* pr_info("%s: asoc(%d), fullcap(%d)\n", __func__, */
 				/* val->intval, fullcap); */
 #if !defined(CONFIG_SEC_FACTORY)
@@ -2460,8 +2469,10 @@ static int max77729_fg_set_property(struct power_supply *psy,
 			/* if (fuelgauge->vempty_mode >= VEMPTY_MODE_SW_VALERT) { */
 				/* max77729_fg_set_vempty(fuelgauge, VEMPTY_MODE_HW); */
 				/* fuelgauge->initial_update_of_soc = true; */
+				mutex_lock(&fuelgauge->fg_lock);
 				max77729_fg_fuelalert_init(fuelgauge,
 					fuelgauge->pdata->fuel_alert_soc, 2800);
+				mutex_unlock(&fuelgauge->fg_lock);
 			/* } */
 		}
 		break;
@@ -2629,8 +2640,13 @@ static void max77729_fg_isr_work(struct work_struct *work)
 	struct max77729_fuelgauge_data *fuelgauge =
 	    container_of(work, struct max77729_fuelgauge_data, isr_work.work);
 
-	/* process for fuel gauge chip */
-	max77729_fg_fuelalert_process(fuelgauge);
+	mutex_lock(&fuelgauge->fg_lock);
+	if (fuelgauge->fuel_alert_pending) {
+		/* process for fuel gauge chip */
+		max77729_fg_fuelalert_process(fuelgauge);
+		fuelgauge->fuel_alert_pending = false;
+	}
+	mutex_unlock(&fuelgauge->fg_lock);
 
 	__pm_relax(fuelgauge->fuel_alert_ws);
 }
@@ -2660,12 +2676,18 @@ static irqreturn_t max77729_fg_irq_thread(int irq, void *irq_data)
 	}
 	max77729_update_reg(fuelgauge->pmic, MAX77729_PMIC_REG_INTSRC_MASK,
 			    MAX77729_IRQSRC_FG, MAX77729_IRQSRC_FG);
-	if (fuelgauge->is_fuel_alerted)
+	mutex_lock(&fuelgauge->fg_lock);
+	if (fuelgauge->is_fuel_alerted) {
+		mutex_unlock(&fuelgauge->fg_lock);
 		return IRQ_HANDLED;
+	}
 
 	__pm_stay_awake(fuelgauge->fuel_alert_ws);
 	fuelgauge->is_fuel_alerted = true;
-	schedule_delayed_work(&fuelgauge->isr_work,  msecs_to_jiffies(0));
+	fuelgauge->fuel_alert_pending = true;
+	mutex_unlock(&fuelgauge->fg_lock);
+
+	schedule_delayed_work(&fuelgauge->isr_work, msecs_to_jiffies(0));
 
 	return IRQ_HANDLED;
 }
@@ -2891,7 +2913,8 @@ static int max77729_fuelgauge_parse_dt(struct max77729_fuelgauge_data *fuelgauge
 
 		fuelgauge->battery_data->battery_id = battery_id;
 		/*for fake battery test scene*/
-		if(battery_id == BATTERY_VENDOR_UNKNOWN)
+		if (battery_id == BATTERY_VENDOR_UNKNOWN ||
+		    battery_id == BATTERY_VENDOR_NVT)
 			battery_id = 1;
 
 		/* pr_info("%s: battery_id = %d\n", __func__, fuelgauge->battery_data->battery_id); */
@@ -2910,6 +2933,14 @@ static int max77729_fuelgauge_parse_dt(struct max77729_fuelgauge_data *fuelgauge
 			return -EINVAL;
 		} else {
 			char prop_name[PROPERTY_NAME_SIZE];
+
+			snprintf(prop_name, PROPERTY_NAME_SIZE, "battery%d,%s",
+				battery_id, "capacity");
+			if (!of_find_property(np, prop_name, NULL) && battery_id != 1) {
+				pr_warn("missing %s in DT, falling back to battery1\n",
+					prop_name);
+				battery_id = 1;
+			}
 
 			snprintf(prop_name, PROPERTY_NAME_SIZE, "battery%d,%s",
 				battery_id, "v_empty");
@@ -3219,9 +3250,15 @@ static int max77729_fuelgauge_probe(struct platform_device *pdev)
 		/* __func__, pdata->irq_base, fuelgauge->fg_irq); */
 
 	fuelgauge->is_fuel_alerted = false;
+	fuelgauge->fuel_alert_pending = false;
 	if (fuelgauge->pdata->fuel_alert_soc >= 0) {
-		if (max77729_fg_fuelalert_init(fuelgauge,
-				fuelgauge->pdata->fuel_alert_soc, 2800)) {
+		bool alert_init_ok;
+
+		mutex_lock(&fuelgauge->fg_lock);
+		alert_init_ok = max77729_fg_fuelalert_init(fuelgauge,
+				fuelgauge->pdata->fuel_alert_soc, 2800);
+		mutex_unlock(&fuelgauge->fg_lock);
+		if (alert_init_ok) {
 			fuelgauge->fuel_alert_ws = wakeup_source_register(&pdev->dev, "fuel_alerted");
 			if (!fuelgauge->fuel_alert_ws) {
 				pr_err("%s: Failed to Register fuel_alert_ws\n", __func__);

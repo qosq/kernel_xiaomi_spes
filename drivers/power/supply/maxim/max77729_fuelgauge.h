@@ -244,6 +244,7 @@ struct max77729_fuelgauge_data {
 	struct battery_data_t        *battery_data;
 
 	bool is_fuel_alerted;
+	bool fuel_alert_pending;
 	struct wakeup_source *fuel_alert_ws;
 
 	unsigned int capacity_old;	/* only for atomic calculation */
