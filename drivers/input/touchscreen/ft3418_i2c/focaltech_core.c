@@ -518,17 +518,19 @@ static int fts_read_touchdata(struct fts_ts_data *data)
     memset(buf, 0xFF, data->pnt_buf_size);
     buf[0] = 0x01;
 
-   if (data->aod_changed) {
-        if (0 == fts_gesture_readdata(data, NULL)) {
-            FTS_INFO("succuss to get gesture data in irq handler---aod_changed");
-            return 1;
+    if (READ_ONCE(data->suspended)) {
+        if (READ_ONCE(data->aod_changed)) {
+            if (0 == fts_gesture_readdata(data, NULL)) {
+                FTS_INFO("succuss to get gesture data in irq handler---aod_changed");
+                return 1;
+            }
         }
-    }
 
-    if (data->gesture_mode) {
-        if (0 == fts_gesture_readdata(data, NULL)) {
-            FTS_INFO("succuss to get gesture data in irq handler---gesture_mode");
-            return 1;
+        if (READ_ONCE(data->gesture_mode)) {
+            if (0 == fts_gesture_readdata(data, NULL)) {
+                FTS_INFO("succuss to get gesture data in irq handler---gesture_mode");
+                return 1;
+            }
         }
     }
 
