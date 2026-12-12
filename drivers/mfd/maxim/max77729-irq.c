@@ -22,6 +22,7 @@
 #include <linux/irq.h>
 #include <linux/interrupt.h>
 #include <linux/gpio.h>
+#include <linux/pm_wakeup.h>
 #include <linux/mfd/max77729.h>
 #include <linux/mfd/max77729-private.h>
 
@@ -206,25 +207,21 @@ static irqreturn_t max77729_irq_thread(int irq, void *data)
 	/* pr_info("%s: irq gpio pre-state(0x%02x)\n", __func__, */
 				/* gpio_get_value(max77729->irq_gpio)); */
 
-#if defined(CONFIG_QCOM_IFPMIC_SUSPEND)
-	max77729->doing_irq = 1;
-
-	ret = wait_event_timeout(max77729->suspend_wait,
-						!max77729->suspended,
-						msecs_to_jiffies(200));
-	if (!ret) {
-		pr_info("%s suspend_wait timeout\n", __func__);
-		max77729->doing_irq = 0;
-		return IRQ_NONE;
+	mutex_lock(&max77729->irq_complete);
+	if (max77729->suspended) {
+		max77729->irq_waiting = true;
+		disable_irq_nosync(irq);
+		pm_wakeup_hard_event(max77729->dev);
+		mutex_unlock(&max77729->irq_complete);
+		return IRQ_HANDLED;
 	}
-#endif
 
 	ret = max77729_read_reg(max77729->i2c,
 					MAX77729_PMIC_REG_INTSRC, &irq_src);
 	if (ret) {
 		pr_err("%s:%s Failed to read interrupt source: %d\n",
 			MFD_DEV_NAME, __func__, ret);
-			max77729->doing_irq = 0;
+		mutex_unlock(&max77729->irq_complete);
 		return IRQ_NONE;
 	}
 
@@ -325,13 +322,12 @@ static irqreturn_t max77729_irq_thread(int irq, void *data)
 	}
 
 done:
-	max77729->doing_irq = 0;
-	if(max77729->cc_booting_complete){
-		max77729->is_usbc_queue = !(max77729->check_usbc_opcode_queue());
-		/* pr_info("%s doing_irq = %d, is_usbc_queue=%d\n", __func__, */
-				/* max77729->doing_irq, max77729->is_usbc_queue); */
-		wake_up_interruptible(&max77729->queue_empty_wait_q);
+	if (max77729->cc_booting_complete) {
+		if (max77729->check_usbc_opcode_queue)
+			max77729->is_usbc_queue = !(max77729->check_usbc_opcode_queue());
+		wake_up(&max77729->queue_empty_wait_q);
 	}
+	mutex_unlock(&max77729->irq_complete);
 	return IRQ_HANDLED;
 }
 

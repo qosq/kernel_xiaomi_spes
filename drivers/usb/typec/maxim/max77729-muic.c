@@ -440,17 +440,13 @@ int max77729_muic_suspend(struct max77729_usbc_platform_data *usbc_data)
 	struct max77729_muic_data *muic_data = usbc_data->muic_data;
 
 	/* pr_info("%s\n", __func__); */
-	cancel_delayed_work(&(muic_data->debug_work));
+	if (muic_data)
+		cancel_delayed_work_sync(&(muic_data->debug_work));
 
 	return 0;
 }
 
 int max77729_muic_resume(struct max77729_usbc_platform_data *usbc_data)
 {
-	struct max77729_muic_data *muic_data = usbc_data->muic_data;
-
-	/* pr_info("%s\n", __func__); */
-	schedule_delayed_work(&(muic_data->debug_work), msecs_to_jiffies(1000));
-
 	return 0;
 }

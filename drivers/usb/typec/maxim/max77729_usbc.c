@@ -1806,8 +1806,13 @@ static void dequeue_usbc_cmd
 	} else
 		usbc_cmd_queue->front = usbc_cmd_queue->front->next;
 
-	if (is_empty_usbc_cmd_queue(usbc_cmd_queue))
+	if (is_empty_usbc_cmd_queue(usbc_cmd_queue)) {
 		usbc_cmd_queue->rear = NULL;
+		if (g_usbc_data && g_usbc_data->max77729) {
+			g_usbc_data->max77729->is_usbc_queue = 0;
+			wake_up(&g_usbc_data->max77729->queue_empty_wait_q);
+		}
+	}
 
 	kfree(temp_node);
 }
@@ -2295,6 +2300,11 @@ void max77729_usbc_clear_queue(struct max77729_usbc_platform_data *usbc_data)
 			usbc_data->recover_opcode_list[cmd_data.opcode] = true;
 			usbc_data->need_recover = true;
 		}
+	}
+	if (is_empty_usbc_cmd_queue(cmd_queue) &&
+	    g_usbc_data && g_usbc_data->max77729) {
+		g_usbc_data->max77729->is_usbc_queue = 0;
+		wake_up(&g_usbc_data->max77729->queue_empty_wait_q);
 	}
 	usbc_data->opcode_stamp = 0;
 	msg_maxim("OUT");
@@ -3479,6 +3489,13 @@ static int max77729_usbc_suspend(struct device *dev)
 {
 	struct max77729_usbc_platform_data *usbc_data =
 		dev_get_drvdata(dev);
+
+	if ((usbc_data->muic_data &&
+	     work_busy(&usbc_data->muic_data->qc_work.work)) ||
+	    (usbc_data->pd_data &&
+	     work_busy(&usbc_data->pd_data->retry_work.work)) ||
+	    work_busy(&usbc_data->vbus_hard_reset_work.work))
+		return -EBUSY;
 
 	max77729_muic_suspend(usbc_data);
 

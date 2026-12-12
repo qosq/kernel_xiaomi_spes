@@ -393,11 +393,11 @@ struct max77729_dev {
 	u8 usbc_irq;
 
 	bool suspended;
-	wait_queue_head_t suspend_wait;
+	struct mutex irq_complete;
+	bool irq_waiting;
 
 	/* QCOM_IFPMIC_SUSPEND */
 	wait_queue_head_t queue_empty_wait_q;
-	int doing_irq;
 	int is_usbc_queue;
 	bool (*check_usbc_opcode_queue) (void);
 

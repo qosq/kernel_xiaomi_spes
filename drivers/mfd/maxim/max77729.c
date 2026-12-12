@@ -832,9 +832,10 @@ static int max77729_i2c_probe(struct i2c_client *i2c,
 		goto err;
 	}
 	mutex_init(&max77729->i2c_lock);
+	mutex_init(&max77729->irq_complete);
 
 	max77729->suspended = false;
-	init_waitqueue_head(&max77729->suspend_wait);
+	max77729->irq_waiting = false;
 
 	i2c_set_clientdata(i2c, max77729);
 
@@ -937,6 +938,7 @@ err_irq_init:
 	i2c_unregister_device(max77729->fuelgauge);
 	i2c_unregister_device(max77729->debug);
 err_w_lock:
+	mutex_destroy(&max77729->irq_complete);
 	mutex_destroy(&max77729->i2c_lock);
 err:
 	kfree(max77729);
@@ -954,6 +956,7 @@ static int max77729_i2c_remove(struct i2c_client *i2c)
 	i2c_unregister_device(max77729->charger);
 	i2c_unregister_device(max77729->fuelgauge);
 	i2c_unregister_device(max77729->debug);
+	mutex_destroy(&max77729->irq_complete);
 	kfree(max77729);
 
 	return 0;
@@ -981,28 +984,61 @@ static int max77729_suspend(struct device *dev)
 
 	/* pr_info("%s:%s\n", MFD_DEV_NAME, __func__); */
 
+	wait_event_timeout(max77729->queue_empty_wait_q,
+			!max77729->is_usbc_queue, 1*HZ);
+
+	mutex_lock(&max77729->irq_complete);
+	if (max77729->is_usbc_queue ||
+	    (max77729->check_usbc_opcode_queue &&
+	     !max77729->check_usbc_opcode_queue())) {
+		mutex_unlock(&max77729->irq_complete);
+		return -EBUSY;
+	}
+	max77729->suspended = true;
+	max77729->irq_waiting = false;
+	mutex_unlock(&max77729->irq_complete);
+
 	if (device_may_wakeup(dev))
 		enable_irq_wake(max77729->irq);
 
-	max77729->suspended =  true;
-
-	wait_event_interruptible_timeout(max77729->queue_empty_wait_q,
-					(!max77729->doing_irq) && (!max77729->is_usbc_queue), 1*HZ);
 	return 0;
 }
+
+#ifdef CONFIG_PM_SLEEP
+static int max77729_suspend_noirq(struct device *dev)
+{
+	struct i2c_client *i2c = container_of(dev, struct i2c_client, dev);
+	struct max77729_dev *max77729 = i2c_get_clientdata(i2c);
+	bool waiting;
+
+	mutex_lock(&max77729->irq_complete);
+	waiting = max77729->irq_waiting;
+	mutex_unlock(&max77729->irq_complete);
+
+	return waiting ? -EBUSY : 0;
+}
+#endif
 
 static int max77729_resume(struct device *dev)
 {
 	struct i2c_client *i2c = container_of(dev, struct i2c_client, dev);
 	struct max77729_dev *max77729 = i2c_get_clientdata(i2c);
-	max77729->suspended =  false;
-	wake_up(&max77729->suspend_wait);
-
+	bool waiting;
 
 	/* pr_info("%s:%s\n", MFD_DEV_NAME, __func__); */
 
 	if (device_may_wakeup(dev))
 		disable_irq_wake(max77729->irq);
+
+	mutex_lock(&max77729->irq_complete);
+	max77729->suspended = false;
+	waiting = max77729->irq_waiting;
+	max77729->irq_waiting = false;
+	mutex_unlock(&max77729->irq_complete);
+
+	if (waiting)
+		enable_irq(max77729->irq);
+
 	return 0;
 }
 #else
@@ -1038,6 +1074,9 @@ static int max77729_restore(struct device *dev)
 
 const struct dev_pm_ops max77729_pm = {
 	.suspend = max77729_suspend,
+#if defined(CONFIG_PM) && defined(CONFIG_PM_SLEEP)
+	.suspend_noirq = max77729_suspend_noirq,
+#endif
 	.resume = max77729_resume,
 #ifdef CONFIG_HIBERNATION
 	.freeze =  max77729_freeze,
