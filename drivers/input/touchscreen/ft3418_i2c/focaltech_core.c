@@ -1642,6 +1642,10 @@ static int fts_ts_suspend(struct device *dev)
 
 	FTS_INFO("Enter to suspend");
 
+    fts_irq_disable();
+    synchronize_irq(ts_data->irq);
+    fts_release_all_finger();
+
 #if FTS_ESDCHECK_EN
     fts_esdcheck_suspend();
 #endif
@@ -1652,12 +1656,9 @@ static int fts_ts_suspend(struct device *dev)
             FTS_ERROR("gesture suspend failed: %d; falling back to power suspend",
                       ret);
         } else {
-            fts_irq_enable();
             power_suspend = false;
         }
     } else {
-        fts_irq_disable();
-
         FTS_INFO("make TP enter into sleep mode");
         ret = fts_write_reg(FTS_REG_POWER_MODE, FTS_REG_POWER_MODE_SLEEP);
         if (ret < 0)
@@ -1673,8 +1674,9 @@ static int fts_ts_suspend(struct device *dev)
 #endif
     }
 
-    fts_release_all_finger();
-    ts_data->suspended = true;
+    WRITE_ONCE(ts_data->suspended, true);
+    if (!power_suspend)
+        fts_irq_enable();
     FTS_FUNC_EXIT();
     return 0;
 }
@@ -1692,6 +1694,8 @@ static int fts_ts_resume(struct device *dev)
 
 	FTS_INFO("Enter to resume");
 
+    fts_irq_disable();
+    synchronize_irq(ts_data->irq);
     fts_release_all_finger();
 
     if (!ts_data->ic_info.is_incell) {
@@ -1715,11 +1719,10 @@ static int fts_ts_resume(struct device *dev)
         ret = fts_gesture_resume(ts_data);
         if (ret < 0)
             FTS_ERROR("gesture resume failed: %d", ret);
-    } else {
-        fts_irq_enable();
     }
 
-    ts_data->suspended = false;
+    WRITE_ONCE(ts_data->suspended, false);
+    fts_irq_enable();
 
     FTS_FUNC_EXIT();
     return 0;
