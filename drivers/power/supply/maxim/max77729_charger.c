@@ -7,7 +7,6 @@
  * published by the Free Software Foundation.
  */
 #define pr_fmt(fmt)	"[MAX77729-chg] %s: " fmt, __func__
-#define DEBUG
 
 #include <linux/mfd/max77729-private.h>
 #include <linux/debugfs.h>
@@ -74,7 +73,7 @@ extern void stop_usb_host(void *data);
 extern void stop_usb_peripheral(void *data);
 extern void start_usb_host(void *data, bool ss);
 extern void start_usb_peripheral(void *data);
-extern int max77729_select_pdo(int num);
+extern void max77729_select_pdo(int num);
 extern int max77729_select_pps(int num, int ppsVol, int ppsCur);
 extern int com_to_usb_ap(struct max77729_muic_data *muic_data);
 extern void max77729_rerun_chgdet(struct max77729_usbc_platform_data *usbpd_data);
@@ -156,28 +155,48 @@ static void max77729_chg_set_mode_state(struct max77729_charger_data *charger,
 static void max77729_set_switching_frequency(struct max77729_charger_data *charger,
 					int frequency);
 
+static struct power_supply *max77729_get_cached_psy(struct power_supply **slot,
+						    const char *name)
+{
+	struct power_supply *psy = READ_ONCE(*slot);
+
+	if (psy)
+		return psy;
+
+	psy = power_supply_get_by_name(name);
+	if (!psy)
+		return NULL;
+
+	if (cmpxchg(slot, NULL, psy) != NULL) {
+		power_supply_put(psy);
+		psy = READ_ONCE(*slot);
+	}
+
+	return psy;
+}
+
 static int max77729_set_fast_charge_mode(struct max77729_charger_data *charger, int pd_active)
 {
 	int rc = 0;
 	union power_supply_propval prop ={0, };
 	int batt_verify = 0, batt_soc = 0, batt_temp = 0;
+	struct power_supply *psy_bms;
 
-	if(!charger->psy_bms)
-		charger->psy_bms = power_supply_get_by_name("bms");
-	if(charger->psy_bms){
-		rc = power_supply_get_property(charger->psy_bms, POWER_SUPPLY_PROP_CHIP_OK, &prop);
+	psy_bms = max77729_get_cached_psy(&charger->psy_bms, "bms");
+	if (psy_bms) {
+		rc = power_supply_get_property(psy_bms, POWER_SUPPLY_PROP_CHIP_OK, &prop);
 		if (rc < 0) {
 			pr_err("%s : get battery chip ok fail\n",__func__);
 		}
 		batt_verify = prop.intval;
 
-		rc = power_supply_get_property(charger->psy_bms, POWER_SUPPLY_PROP_CAPACITY, &prop);
+		rc = power_supply_get_property(psy_bms, POWER_SUPPLY_PROP_CAPACITY, &prop);
 		if (rc < 0) {
 			pr_err("%s : get battery capatity fail\n", __func__);
 		}
 		batt_soc = prop.intval;
 
-		rc = power_supply_get_property(charger->psy_bms, POWER_SUPPLY_PROP_TEMP, &prop);
+		rc = power_supply_get_property(psy_bms, POWER_SUPPLY_PROP_TEMP, &prop);
 		if (rc < 0) {
 			pr_err("%s : get battery temp fail\n", __func__);
 		}
@@ -240,15 +259,6 @@ static void check_charger_unlock_state(struct max77729_charger_data *charger)
 
 static void max77729_test_read(struct max77729_charger_data *charger)
 {
-	u8 data = 0;
-	u32 addr = 0;
-	char str[1024] = { 0, };
-
-	for (addr = 0xB1; addr <= 0xC3; addr++) {
-		max77729_read_reg(charger->i2c, addr, &data);
-		sprintf(str + strlen(str), "[0x%02x]0x%02x, ", addr, data);
-	}
-	/* pr_info("max77729 : %s\n", str); */
 }
 
 static int max77729_get_autoibus(struct max77729_charger_data *charger)
@@ -438,7 +448,8 @@ static int max77729_get_float_voltage(struct max77729_charger_data *charger)
 
 static int max77729_get_charging_health(struct max77729_charger_data *charger)
 {
-	union power_supply_propval value, val_iin, val_vbyp;
+	union power_supply_propval value = { 0 };
+	struct power_supply *psy_bms;
 	int state = POWER_SUPPLY_HEALTH_GOOD;
 	int vbus_state, retry_cnt;
 	u8 chg_dtls, reg_data, chg_cnfg_00;
@@ -509,14 +520,6 @@ static int max77729_get_charging_health(struct max77729_charger_data *charger)
 		abnormal_status = true;
 	}
 
-	val_iin.intval = SEC_BATTERY_IIN_MA;
-	psy_do_property("bms", get,
-		POWER_SUPPLY_EXT_PROP_MEASURE_INPUT, val_iin);
-
-	val_vbyp.intval = SEC_BATTERY_VBYP;
-	psy_do_property("bms", get,
-		POWER_SUPPLY_EXT_PROP_MEASURE_INPUT, val_vbyp);
-
 	/* pr_info("%s: vbus_state: 0x%x, chg_dtls: 0x%x, iin: %dmA, vbyp: %dmV, health: %d, abnormal: %s\n", */
 		/* __func__, vbus_state, chg_dtls, val_iin.intval, */
 		/* val_vbyp.intval, value.intval, (abnormal_status ? "true" : "false")); */
@@ -540,9 +543,10 @@ static int max77729_get_charging_health(struct max77729_charger_data *charger)
 			state = POWER_SUPPLY_HEALTH_OVERVOLTAGE;
 		}
 	} else if (((vbus_state == 0x0) || (vbus_state == 0x01)) && (chg_dtls & 0x08)
-		   && (chg_cnfg_00 & MAX77729_MODE_5_BUCK_CHG_ON)
-		   && (is_not_wireless_type(charger->cable_type))) {
-		pr_info("%s: vbus is under\n", __func__);
+		   && ((chg_cnfg_00 & MAX77729_MODE_5_BUCK_CHG_ON) == MAX77729_MODE_5_BUCK_CHG_ON)
+		   && ((is_wired_type(charger->cable_type) && charger->cable_type != SEC_BATTERY_CABLE_UNKNOWN)
+			|| charger->pd_active)) {
+		pr_debug("%s: vbus is under\n", __func__);
 		state = POWER_SUPPLY_HEALTH_UNKNOWN;
 	/* } else if ((value.intval == POWER_SUPPLY_EXT_HEALTH_UNDERVOLTAGE) && */
 		   /* ((vbus_state == 0x0) || (vbus_state == 0x01)) && */
@@ -572,32 +576,23 @@ static int max77729_get_charging_health(struct max77729_charger_data *charger)
 		}
 	}
 
-	if (state == POWER_SUPPLY_HEALTH_GOOD && charger->psy_bms) {
-		power_supply_get_property(charger->psy_bms, POWER_SUPPLY_PROP_TEMP, &value);
-
-		if(value.intval >= 600)
-		{
-			state = POWER_SUPPLY_HEALTH_OVERHEAT;
-		}
-		else if(value.intval >= 580 && value.intval < 600)
-		{
-			state = POWER_SUPPLY_HEALTH_HOT;
-		}
-		else if(value.intval >= 450 && value.intval < 580)
-		{
-			state = POWER_SUPPLY_HEALTH_WARM;
-		}
-		else if(value.intval >= 150 && value.intval < 450)
-		{
-			state = POWER_SUPPLY_HEALTH_GOOD;
-		}
-		else if(value.intval >= 0 && value.intval < 150)
-		{
-			state = POWER_SUPPLY_HEALTH_COOL;
-		}
-		else if(value.intval < 0)
-		{
-			state = POWER_SUPPLY_HEALTH_COLD;
+	if (state == POWER_SUPPLY_HEALTH_GOOD) {
+		psy_bms = max77729_get_cached_psy(&charger->psy_bms, "bms");
+		if (psy_bms &&
+		    power_supply_get_property(psy_bms, POWER_SUPPLY_PROP_TEMP, &value) == 0) {
+			if (value.intval >= 600) {
+				state = POWER_SUPPLY_HEALTH_OVERHEAT;
+			} else if (value.intval >= 580 && value.intval < 600) {
+				state = POWER_SUPPLY_HEALTH_HOT;
+			} else if (value.intval >= 450 && value.intval < 580) {
+				state = POWER_SUPPLY_HEALTH_WARM;
+			} else if (value.intval >= 150 && value.intval < 450) {
+				state = POWER_SUPPLY_HEALTH_GOOD;
+			} else if (value.intval >= 0 && value.intval < 150) {
+				state = POWER_SUPPLY_HEALTH_COOL;
+			} else if (value.intval < 0) {
+				state = POWER_SUPPLY_HEALTH_COLD;
+			}
 		}
 	}
 	return (int)state;
@@ -958,9 +953,12 @@ static int max77729_check_wcin_before_otg_on(struct max77729_charger_data *charg
 		return -ENODEV;
 	if ((psy->desc->get_property != NULL) &&
 		(psy->desc->get_property(psy, POWER_SUPPLY_PROP_ONLINE, &value) >= 0)) {
-		if (value.intval)
+		if (value.intval) {
+			power_supply_put(psy);
 			return 0;
+		}
 	} else {
+		power_supply_put(psy);
 		return -ENODEV;
 	}
 	power_supply_put(psy);
@@ -1169,10 +1167,14 @@ static void max77729_charger_initialize(struct max77729_charger_data *charger)
 	max77729_update_reg(charger->i2c, MAX77729_CHG_REG_CNFG_07,
 			    MAX77729_CHG_FMBST, CHG_CNFG_07_REG_FMBST_MASK);
 
-	if (charger->jig_low_active)
-		jig_gpio = !gpio_get_value(charger->jig_gpio);
-	else
-		jig_gpio = gpio_get_value(charger->jig_gpio);
+	if (gpio_is_valid(charger->jig_gpio)) {
+		if (charger->jig_low_active)
+			jig_gpio = !gpio_get_value(charger->jig_gpio);
+		else
+			jig_gpio = gpio_get_value(charger->jig_gpio);
+	} else {
+		jig_gpio = 0;
+	}
 
 	max77729_update_reg(charger->i2c, MAX77729_CHG_REG_CNFG_07,
 			    (jig_gpio << CHG_CNFG_07_REG_FGSRC_SHIFT),
@@ -1486,7 +1488,8 @@ static int max77729_chg_get_property(struct power_supply *psy,
 	enum power_supply_ext_property ext_psp = (enum power_supply_ext_property) psp;
 	u8 reg_data;
 	int rc;
-	union power_supply_propval value;
+	union power_supply_propval value = { 0 };
+	struct power_supply *psy_bms;
 
 	switch ((int)psp) {
 	case POWER_SUPPLY_PROP_ONLINE:
@@ -1500,28 +1503,27 @@ static int max77729_chg_get_property(struct power_supply *psy,
 			}
 		}
 
-		if(!charger->psy_bms)
-			charger->psy_bms = power_supply_get_by_name("bms");
-                if (charger->psy_bms) {
-                        rc = power_supply_get_property(charger->psy_bms, POWER_SUPPLY_PROP_VOLTAGE_AVG, &value);
+		psy_bms = max77729_get_cached_psy(&charger->psy_bms, "bms");
+                if (psy_bms) {
+                        rc = power_supply_get_property(psy_bms, POWER_SUPPLY_PROP_VOLTAGE_AVG, &value);
                         if (rc < 0) {
                                 value.intval = 3800;
                                 pr_err("%s : get POWER_SUPPLY_PROP_CURRENT_AVG fail\n", __func__);
                         }
+                        if (value.intval < 3300)
+                               val->intval = 0;
                 }
-                if (value.intval < 3300)
-                       val->intval = 0;
 		break;
 	case POWER_SUPPLY_PROP_PRESENT:
 		val->intval = max77729_check_battery(charger);
 		break;
 	case POWER_SUPPLY_PROP_STATUS:
 		val->intval = max77729_get_charger_state(charger);
-		if (get_effective_result_locked(charger->fv_votable) < 4450) {
+		if (get_effective_result(charger->fv_votable) < 4450) {
 			if (val->intval == POWER_SUPPLY_STATUS_FULL) {
 				val->intval = POWER_SUPPLY_STATUS_CHARGING;
 			}
-		} else if (get_client_vote_locked(charger->usb_icl_votable, MAIN_CHG_ENABLE_VOTER) == MAIN_ICL_MIN) {
+		} else if (get_client_vote(charger->usb_icl_votable, MAIN_CHG_ENABLE_VOTER) == MAIN_ICL_MIN) {
 			val->intval = POWER_SUPPLY_STATUS_CHARGING;
 		}
 		break;
@@ -1865,7 +1867,7 @@ static int max77729_chg_set_property(struct power_supply *psy,
 				max77729_set_sysovlo(charger, 1);
 
 			/* Enable AICL IRQ */
-			if (charger->irq_aicl_enabled == 0) {
+			if (charger->irq_aicl_requested && charger->irq_aicl_enabled == 0) {
 				charger->irq_aicl_enabled = 1;
 				enable_irq(charger->irq_aicl);
 				max77729_read_reg(charger->i2c,
@@ -1886,7 +1888,7 @@ static int max77729_chg_set_property(struct power_supply *psy,
 			if (is_hv_wire_type(charger->cable_type) ||
 				(charger->cable_type == SEC_BATTERY_CABLE_HV_TA_CHG_LIMIT)) {
 				/* Disable AICL IRQ */
-				if (charger->irq_aicl_enabled == 1) {
+				if (charger->irq_aicl_requested && charger->irq_aicl_enabled == 1) {
 					charger->irq_aicl_enabled = 0;
 					disable_irq_nosync(charger->irq_aicl);
 					cancel_delayed_work(&charger->aicl_work);
@@ -2111,7 +2113,8 @@ static int max77729_otg_set_property(struct power_supply *psy,
 		/* mfc_fw_update = val->intval */
 		/* if (!mfc_fw_update) { */
 			max77729_set_otg(charger, val->intval);
-			if (val->intval && (charger->irq_aicl_enabled == 1)) {
+			if (val->intval && charger->irq_aicl_requested &&
+			    (charger->irq_aicl_enabled == 1)) {
 				charger->irq_aicl_enabled = 0;
 				disable_irq_nosync(charger->irq_aicl);
 				cancel_delayed_work(&charger->aicl_work);
@@ -2176,8 +2179,12 @@ int max77729_usb_get_property(struct power_supply *psy,
 		enum power_supply_property psp,
 		union power_supply_propval *val)
 {
-	struct max77729_charger_data *charger = g_max77729_charger;
+	struct max77729_charger_data *charger = READ_ONCE(g_max77729_charger);
 	int rc = 0;
+
+	if (!charger)
+		return -ENODEV;
+
 	val->intval = 0;
 
 	switch (psp) {
@@ -2210,7 +2217,7 @@ int max77729_usb_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_TYPEC_MODE:
 
 		val->intval = POWER_SUPPLY_TYPEC_NONE;
-		if (g_usbc_data) {
+		if (g_usbc_data && g_usbc_data->cc_data) {
 			switch(g_usbc_data->cc_data->ccistat) {
 				case NOT_IN_UFP_MODE:
 					val->intval = POWER_SUPPLY_TYPEC_SINK;
@@ -2285,10 +2292,13 @@ int max77729_usb_set_property(struct power_supply *psy,
 		enum power_supply_property psp,
 		const union power_supply_propval *val)
 {
-	struct max77729_charger_data *charger = g_max77729_charger;
+	struct max77729_charger_data *charger = READ_ONCE(g_max77729_charger);
  	union power_supply_propval value;
 
 	int rc = 0;
+
+	if (!charger)
+		return -ENODEV;
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_REAL_TYPE:
@@ -2379,9 +2389,13 @@ int max77729_batt_get_property(struct power_supply *psy,
 		enum power_supply_property psp,
 		union power_supply_propval *pval)
 {
-	struct max77729_charger_data *charger = g_max77729_charger;
+	struct max77729_charger_data *charger = READ_ONCE(g_max77729_charger);
+	struct power_supply *psy_bms, *psy_batt;
 	int rc = 0;
 	union power_supply_propval val ={0, };
+
+	if (!charger)
+		return -ENODEV;
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_PRESENT:
@@ -2389,11 +2403,11 @@ int max77729_batt_get_property(struct power_supply *psy,
 		break;
 	case POWER_SUPPLY_PROP_STATUS:
 		pval->intval = max77729_get_charger_state(charger);
-		if (get_effective_result_locked(charger->fv_votable) < 4450) {
+		if (get_effective_result(charger->fv_votable) < 4450) {
 			if (pval->intval == POWER_SUPPLY_STATUS_FULL) {
 				pval->intval = POWER_SUPPLY_STATUS_CHARGING;
 			}
-		} else if (get_client_vote_locked(charger->usb_icl_votable, MAIN_CHG_ENABLE_VOTER) == MAIN_ICL_MIN) {
+		} else if (get_client_vote(charger->usb_icl_votable, MAIN_CHG_ENABLE_VOTER) == MAIN_ICL_MIN) {
 			pval->intval = POWER_SUPPLY_STATUS_CHARGING;
 		}
 		if (((pval->intval == POWER_SUPPLY_STATUS_DISCHARGING) ||
@@ -2401,23 +2415,20 @@ int max77729_batt_get_property(struct power_supply *psy,
 			(charger->real_type > 0))
 			pval->intval = POWER_SUPPLY_STATUS_CHARGING;
 
-		if(!charger->psy_bms)
-                charger->psy_bms = power_supply_get_by_name("bms");
-                if (charger->psy_bms) {
-                        rc = power_supply_get_property(charger->psy_bms, POWER_SUPPLY_PROP_VOLTAGE_AVG, &val);
+		psy_bms = max77729_get_cached_psy(&charger->psy_bms, "bms");
+                if (psy_bms) {
+                        rc = power_supply_get_property(psy_bms, POWER_SUPPLY_PROP_VOLTAGE_AVG, &val);
                         if (rc < 0) {
                                 val.intval = 3800;
                                 pr_err("%s : get POWER_SUPPLY_PROP_CURRENT_AVG fail\n", __func__);
                         }
+                        if (val.intval < 3300) {
+				pval->intval = POWER_SUPPLY_STATUS_DISCHARGING;
+				psy_batt = max77729_get_cached_psy(&charger->psy_batt, "battery");
+				if (psy_batt)
+					power_supply_changed(psy_batt);
+			}
                 }
-                //pr_err("%s vbat=%d\n", __func__, val.intval);
-                if (val.intval < 3300) {
-			pval->intval = POWER_SUPPLY_STATUS_DISCHARGING;
-			if (!charger->psy_batt)
-				charger->psy_batt = power_supply_get_by_name("battery");
-			if (charger->psy_batt)
-				power_supply_changed(charger->psy_batt);
-		}
 		break;
 	case POWER_SUPPLY_PROP_CAPACITY:
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
@@ -2429,13 +2440,12 @@ int max77729_batt_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_SOC_DECIMAL:
 	case POWER_SUPPLY_PROP_SOC_DECIMAL_RATE:
 	case POWER_SUPPLY_PROP_TECHNOLOGY:
-		if (!charger->psy_bms)
-			charger->psy_bms = power_supply_get_by_name("bms");
-		if(charger->psy_bms)
-			rc = power_supply_get_property(charger->psy_bms, psp, pval);
+		psy_bms = max77729_get_cached_psy(&charger->psy_bms, "bms");
+		if(psy_bms)
+			rc = power_supply_get_property(psy_bms, psp, pval);
 		break;
 	case POWER_SUPPLY_PROP_BATTERY_CHARGING_ENABLED:
-		pval->intval =!(get_client_vote_locked(charger->usb_icl_votable, MAIN_CHG_ENABLE_VOTER) == MAIN_ICL_MIN);
+		pval->intval =!(get_client_vote(charger->usb_icl_votable, MAIN_CHG_ENABLE_VOTER) == MAIN_ICL_MIN);
 		break;
  	case POWER_SUPPLY_PROP_HEALTH:
  		pval->intval = max77729_get_charging_health(charger);
@@ -2455,7 +2465,7 @@ int max77729_batt_get_property(struct power_supply *psy,
 		}
 		break;
 	case POWER_SUPPLY_PROP_INPUT_SUSPEND:
-		pval->intval = (get_client_vote_locked(charger->usb_icl_votable, MAIN_CHG_SUSPEND_VOTER) == 0);
+		pval->intval = (get_client_vote(charger->usb_icl_votable, MAIN_CHG_SUSPEND_VOTER) == 0);
 		break;
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
 		pval->intval = charger->charging_current;
@@ -2536,9 +2546,12 @@ int max77729_batt_set_property(struct power_supply *psy,
 		enum power_supply_property prop,
 		const union power_supply_propval *val)
 {
-	struct max77729_charger_data *charger = g_max77729_charger;
+	struct max77729_charger_data *charger = READ_ONCE(g_max77729_charger);
 	static int last_shutdown_delay;
 	int rc = 0;
+
+	if (!charger)
+		return -ENODEV;
 
 	switch (prop) {
 	case POWER_SUPPLY_PROP_BATTERY_CHARGING_ENABLED:
@@ -2573,11 +2586,12 @@ int max77729_batt_set_property(struct power_supply *psy,
 		break;
 	case POWER_SUPPLY_PROP_SHUTDOWN_DELAY:
 		if (last_shutdown_delay != val->intval) {
+			struct power_supply *psy_batt;
+
 			charger->shutdown_delay = val->intval;
-			if (!charger->psy_batt)
-				charger->psy_batt = power_supply_get_by_name("battery");
-			if (charger->psy_batt)
-				power_supply_changed(charger->psy_batt);
+			psy_batt = max77729_get_cached_psy(&charger->psy_batt, "battery");
+			if (psy_batt)
+				power_supply_changed(psy_batt);
 		}
 		last_shutdown_delay = charger->shutdown_delay;
 		break;
@@ -2682,7 +2696,7 @@ static irqreturn_t max77729_chg_irq_thread(int irq, void *irq_data)
 static irqreturn_t max77729_batp_irq(int irq, void *data)
 {
 	struct max77729_charger_data *charger = data;
-	union power_supply_propval value;
+	union power_supply_propval value = { 0 };
 	u8 reg_data;
 
 	pr_info("%s : irq(%d)\n", __func__, irq);
@@ -2690,8 +2704,10 @@ static irqreturn_t max77729_batp_irq(int irq, void *data)
 	check_charger_unlock_state(charger);
 	max77729_read_reg(charger->i2c, MAX77729_CHG_REG_INT_OK, &reg_data);
 
-	if (!(reg_data & MAX77729_BATP_OK))
+	if (!(reg_data & MAX77729_BATP_OK)) {
+		value.intval = 0;
 		psy_do_property("battery", set, POWER_SUPPLY_PROP_PRESENT, value);
+	}
 
 	return IRQ_HANDLED;
 }
@@ -2703,7 +2719,7 @@ extern void s2mps18_print_adc_val_power(void);
 static irqreturn_t max77729_bat_irq(int irq, void *data)
 {
 	struct max77729_charger_data *charger = data;
-	union power_supply_propval value;
+	union power_supply_propval value = { 0 };
 	u8 reg_int_ok, reg_data;
 
 	max77729_read_reg(charger->i2c, MAX77729_CHG_REG_INT_OK, &reg_int_ok);
@@ -2789,7 +2805,8 @@ static void max77729_aicl_isr_work(struct work_struct *work)
 	u8 aicl_state = 0, reg_data;
 	int aicl_current = 0;
 
-	if (!charger->irq_aicl_enabled || charger->real_type == POWER_SUPPLY_TYPE_USB_HVDCP){ //||
+	if (!charger->irq_aicl_requested || charger->irq_aicl_enabled != 1 ||
+	    charger->real_type == POWER_SUPPLY_TYPE_USB_HVDCP){ //||
 			/* (charger->real_type != POWER_SUPPLY_TYPE_USB_DCP && */
 			/* charger->real_type != POWER_SUPPLY_TYPE_USB && */
 			/* charger->real_type != POWER_SUPPLY_TYPE_USB_FLOAT && */
@@ -2811,8 +2828,8 @@ static void max77729_aicl_isr_work(struct work_struct *work)
 		if (is_not_wireless_type(charger->cable_type))
 			max77729_check_slow_charging(charger, charger->input_current);
 
-		if ((charger->irq_aicl_enabled == 1) && (charger->slow_charging) &&
-			(charger->input_current <= MINIMUM_INPUT_CURRENT)) {
+		if (charger->irq_aicl_requested && (charger->irq_aicl_enabled == 1) &&
+			(charger->slow_charging) && (charger->input_current <= MINIMUM_INPUT_CURRENT)) {
 			charger->irq_aicl_enabled = 0;
 			disable_irq_nosync(charger->irq_aicl);
 			max77729_read_reg(charger->i2c,
@@ -2859,6 +2876,9 @@ static void max77729_enable_aicl_irq(struct max77729_charger_data *charger)
 {
 	int ret;
 
+	if (charger->irq_aicl_requested)
+		return;
+
 	ret = request_threaded_irq(charger->irq_aicl, NULL,
 					max77729_aicl_irq, 0,
 					"aicl-irq", charger);
@@ -2867,6 +2887,7 @@ static void max77729_enable_aicl_irq(struct max77729_charger_data *charger)
 		       __func__, charger->irq_aicl, ret);
 		charger->irq_aicl_enabled = -1;
 	} else {
+		charger->irq_aicl_requested = true;
 		charger->irq_aicl_enabled = 0;
 	}
 	/* pr_info("%s: enabled(%d)\n", __func__, charger->irq_aicl_enabled); */
@@ -2877,11 +2898,15 @@ static void max77729_redet_work(struct work_struct *work)
 	struct max77729_charger_data *charger =
 		container_of(work, struct max77729_charger_data, redet_work.work);
 
+	if (!g_usbc_data || !READ_ONCE(charger->plugged_in))
+		return;
+
 	if (!charger->otg_on) {
 	   if(charger->real_type == POWER_SUPPLY_TYPE_USB_FLOAT || charger->real_type == POWER_SUPPLY_TYPE_UNKNOWN){
 		   max77729_rerun_chgdet(g_usbc_data);   //trigger the next detecion routine
 		   pr_debug("%s: trigger the next detect\n", __func__);
-		   schedule_delayed_work(&charger->adapter_change_work, msecs_to_jiffies(1000));
+		   if (READ_ONCE(charger->plugged_in))
+			   schedule_delayed_work(&charger->adapter_change_work, msecs_to_jiffies(1000));
 	   }
 	}
 }
@@ -2890,6 +2915,7 @@ static void max77729_chgin_isr_work(struct work_struct *work)
 	struct max77729_charger_data *charger =
 		container_of(work, struct max77729_charger_data, chgin_work.work);
 	union power_supply_propval value= {0, };
+	struct power_supply *psy_usb, *psy_batt;
 	u8 chgin_dtls, chg_dtls, chg_cnfg_00, intok;
 
 	max77729_read_reg(charger->i2c, MAX77729_CHG_REG_DETAILS_00, &chgin_dtls);
@@ -2901,24 +2927,23 @@ static void max77729_chgin_isr_work(struct work_struct *work)
 	max77729_read_reg(charger->i2c, MAX77729_CHG_REG_CNFG_00, &chg_cnfg_00);
 	max77729_read_reg(charger->i2c, MAX77729_CHG_REG_INT_OK, &intok);
 
- 	if (!charger->psy_usb) {
-		charger->psy_usb = power_supply_get_by_name("usb");
-		if(!charger->psy_usb)
-		{
-			pr_err("%s get usb psy fail\n", __func__);
-		}
-	}
+	psy_usb = max77729_get_cached_psy(&charger->psy_usb, "usb");
+	if (!psy_usb)
+		pr_err("%s get usb psy fail\n", __func__);
+
 	if(!g_usbc_data || !g_usbc_data->muic_data || !g_usbc_data->cc_data)   {
 		pr_err("%s usbc is not ready ignore this plugin\n", __func__);
+		goto out;
 	}
 
-	if(charger->psy_usb) {
+	if(psy_usb) {
 		max77729_read_reg(charger->muic, REG_BC_STATUS, &g_usbc_data->muic_data->bc_status);
 		g_usbc_data->muic_data->vbusdet  =
 			((g_usbc_data->muic_data->bc_status & BIT_VBUSDet) == BIT_VBUSDet) ? 1 : 0;
 
         if (g_usbc_data->muic_data->vbusdet){
 			pr_debug("max77729 vbus detect!\n");
+			WRITE_ONCE(charger->plugged_in, true);
 			schedule_delayed_work(&charger->adapter_change_work, msecs_to_jiffies(800));
 			max77729_charger_unlock(charger);
   			max77729_set_topoff_current(charger, 250);
@@ -2927,12 +2952,14 @@ static void max77729_chgin_isr_work(struct work_struct *work)
 			max77729_chg_set_wdtmr_kick(charger);
         } else {
 			pr_debug("max77729 adapter plugout! \n");
+			WRITE_ONCE(charger->plugged_in, false);
 
 			stop_usb_peripheral(g_usbc_data);
- 			cancel_delayed_work(&charger->period_work);
-			cancel_delayed_work(&charger->batt_notify_work);
+			cancel_delayed_work_sync(&charger->redet_work);
 			cancel_delayed_work_sync(&charger->adapter_change_work);
 			cancel_delayed_work_sync(&charger->notify_work);
+			cancel_delayed_work_sync(&charger->period_work);
+			cancel_delayed_work_sync(&charger->batt_notify_work);
 			vote(charger->usb_icl_votable, MAX77729_CHG_VOTER, true, 0);
 			vote(charger->fcc_votable, MAX77729_CHG_VOTER, true, 0);
 			vote(charger->chgctrl_votable, "charger-enable", false, charger->charge_mode);
@@ -2950,7 +2977,7 @@ static void max77729_chgin_isr_work(struct work_struct *work)
 			value.intval = 0;
 			psy_do_property("usb", set, POWER_SUPPLY_PROP_ONLINE, value);
 
-			if (charger->irq_aicl_enabled) {
+			if (charger->irq_aicl_requested && charger->irq_aicl_enabled == 1) {
 				charger->irq_aicl_enabled = 0;
 				disable_irq_nosync(charger->irq_aicl);
 				cancel_delayed_work(&charger->aicl_work);
@@ -2961,10 +2988,10 @@ static void max77729_chgin_isr_work(struct work_struct *work)
 			vote(charger->usb_icl_votable, MAIN_CHG_AICL_VOTER, false, 0);
 
              /* schedule_delayed_work(&charger->notify_work, msecs_to_jiffies(300)); */
-			power_supply_changed(charger->psy_usb);
-			if (!charger->psy_batt)
-				charger->psy_batt = power_supply_get_by_name("battery");
-			power_supply_changed(charger->psy_batt);
+			power_supply_changed(psy_usb);
+			psy_batt = max77729_get_cached_psy(&charger->psy_batt, "battery");
+			if (psy_batt)
+				power_supply_changed(psy_batt);
 
 			max77729_chg_set_wdtmr_en(charger, 0);
 		}
@@ -2972,6 +2999,7 @@ static void max77729_chgin_isr_work(struct work_struct *work)
 		queue_delayed_work(charger->wqueue, &charger->chgin_work,
 				msecs_to_jiffies(2000));
 	}
+out:
 	/* pr_err("%s: health(%d), chgin_dtls: 0x%x, chg_dtsl: 0x%x, chg_cnfg_00: 0x%x, intok: 0x%x\n", */
 			/* __func__, value.intval, chgin_dtls, chg_dtls, chg_cnfg_00, intok); */
 
@@ -2998,29 +3026,25 @@ static void max77729_batt_notify_work(struct work_struct *work)
 	struct max77729_charger_data *charger =
 		container_of(work, struct max77729_charger_data, batt_notify_work.work);
 	union power_supply_propval pval ={0,};
+	struct power_supply *psy_usb, *psy_batt;
 	int usb_online = 0;
 
-	if (!charger->psy_usb) {
-		charger->psy_usb = power_supply_get_by_name("usb");
-		if(!charger->psy_usb)
-		{
-			pr_err("%s get usb psy fail\n", __func__);
-		}
-	}
-	if (charger->psy_usb) {
-		power_supply_get_property(charger->psy_usb, POWER_SUPPLY_PROP_ONLINE, &pval);
+	psy_usb = max77729_get_cached_psy(&charger->psy_usb, "usb");
+	if (!psy_usb)
+		pr_err("%s get usb psy fail\n", __func__);
+	if (psy_usb) {
+		power_supply_get_property(psy_usb, POWER_SUPPLY_PROP_ONLINE, &pval);
 		usb_online = pval.intval;
 	}
 	if (usb_online) {
 		pr_err("%s usb_online is ok now\n", __func__);
-		power_supply_changed(charger->psy_usb);
+		power_supply_changed(psy_usb);
 		msleep(500);
-		if (!charger->psy_batt)
-			charger->psy_batt = power_supply_get_by_name("battery");
-		if (charger->psy_batt)
-			power_supply_changed(charger->psy_batt);
+		psy_batt = max77729_get_cached_psy(&charger->psy_batt, "battery");
+		if (psy_batt)
+			power_supply_changed(psy_batt);
 	}
-	if (charger->batt_notify_count++ < 5)
+	if (READ_ONCE(charger->plugged_in) && charger->batt_notify_count++ < 5)
 		schedule_delayed_work(&charger->batt_notify_work, msecs_to_jiffies(1000));
 	else
 		charger->batt_notify_count = 5;
@@ -3031,20 +3055,22 @@ static void max77729_notify_work(struct work_struct *work)
 	struct max77729_charger_data *charger =
 		container_of(work, struct max77729_charger_data, notify_work.work);
 	union power_supply_propval pval ={0,};
+	struct power_supply *psy_usb;
+	enum power_supply_type prev_real_type;
 	int input_curr_limit = 0, fastchg_curr = 6000, mtbf_cur = 0, i;
 
- 	if (!charger->psy_usb) {
-		charger->psy_usb = power_supply_get_by_name("usb");
-		if(!charger->psy_usb)
-		{
-			pr_err("%s get usb psy fail\n", __func__);
-		}
-	}
-	if (charger->psy_usb) {
-		power_supply_get_property(charger->psy_usb, POWER_SUPPLY_PROP_ONLINE, &pval);
+	if (!g_usbc_data || !g_usbc_data->pd_data)
+		return;
+
+	psy_usb = max77729_get_cached_psy(&charger->psy_usb, "usb");
+	if (!psy_usb)
+		pr_err("%s get usb psy fail\n", __func__);
+	if (psy_usb) {
+		prev_real_type = charger->real_type;
+		power_supply_get_property(psy_usb, POWER_SUPPLY_PROP_ONLINE, &pval);
 		if (charger->usb_online != pval.intval){
 			pval.intval = charger->usb_online;
-			power_supply_set_property(charger->psy_usb, POWER_SUPPLY_PROP_ONLINE, &pval);
+			power_supply_set_property(psy_usb, POWER_SUPPLY_PROP_ONLINE, &pval);
 		}
 
  		switch(charger->real_type) {
@@ -3087,7 +3113,7 @@ static void max77729_notify_work(struct work_struct *work)
 					break;
 				}
 			default:
-				power_supply_changed(charger->psy_usb);
+				power_supply_changed(psy_usb);
 				return;
 		}
  		if (charger->pd_active == 1) {
@@ -3097,7 +3123,7 @@ static void max77729_notify_work(struct work_struct *work)
  					if (g_usbc_data->pd_data->pd_noti.sink_status.available_pdo_num > 1){
 						input_curr_limit = g_usbc_data->pd_data->pd_noti.sink_status.power_list[2].max_current;
 						max77729_select_pdo(2);
-						if (charger->irq_aicl_enabled) {
+						if (charger->irq_aicl_requested && charger->irq_aicl_enabled == 1) {
 							charger->irq_aicl_enabled = 0;
 							disable_irq_nosync(charger->irq_aicl);
 							cancel_delayed_work(&charger->aicl_work);
@@ -3126,7 +3152,7 @@ static void max77729_notify_work(struct work_struct *work)
 						input_curr_limit = pPower_list->max_current;
 						max77729_select_pps(i+1, 6000, pPower_list->max_current);
 						charger->real_type = POWER_SUPPLY_TYPE_USB_PD;
-						if (charger->irq_aicl_enabled) {
+						if (charger->irq_aicl_requested && charger->irq_aicl_enabled == 1) {
 							charger->irq_aicl_enabled = 0;
 							disable_irq_nosync(charger->irq_aicl);
 							cancel_delayed_work(&charger->aicl_work);
@@ -3140,7 +3166,7 @@ static void max77729_notify_work(struct work_struct *work)
 						max77729_select_pdo(selected_fixed_pdo);
 						if (g_usbc_data->pd_data->pd_noti.sink_status.power_list[selected_fixed_pdo].max_voltage > 6000){
 							charger->real_type = POWER_SUPPLY_TYPE_USB_PD;
-							if (charger->irq_aicl_enabled) {
+							if (charger->irq_aicl_requested && charger->irq_aicl_enabled == 1) {
 								charger->irq_aicl_enabled = 0;
 								disable_irq_nosync(charger->irq_aicl);
 								cancel_delayed_work(&charger->aicl_work);
@@ -3165,7 +3191,7 @@ static void max77729_notify_work(struct work_struct *work)
 			if (selected_fixed_pdo){
 				if (g_usbc_data->pd_data->pd_noti.sink_status.power_list[selected_fixed_pdo].max_voltage > 6000){
 					charger->real_type = POWER_SUPPLY_TYPE_USB_PD;
-					if (charger->irq_aicl_enabled) {
+					if (charger->irq_aicl_requested && charger->irq_aicl_enabled == 1) {
 						charger->irq_aicl_enabled = 0;
 						disable_irq_nosync(charger->irq_aicl);
 						cancel_delayed_work(&charger->aicl_work);
@@ -3181,7 +3207,15 @@ static void max77729_notify_work(struct work_struct *work)
 			/* vote(charger->usb_icl_votable, MAIN_CHG_AICL_VOTER, false, 0); */
 		}
 
-		power_supply_get_property(charger->psy_usb, POWER_SUPPLY_PROP_MTBF_CUR, &pval);
+		if ((prev_real_type == POWER_SUPPLY_TYPE_USB_PD ||
+		     charger->real_type == POWER_SUPPLY_TYPE_USB_PD) &&
+		    charger->real_type != prev_real_type) {
+			pval.intval = charger->real_type;
+			power_supply_set_property(psy_usb,
+					POWER_SUPPLY_PROP_REAL_TYPE, &pval);
+		}
+
+		power_supply_get_property(psy_usb, POWER_SUPPLY_PROP_MTBF_CUR, &pval);
 		mtbf_cur = pval.intval;
 		if (input_curr_limit <= 1000 && mtbf_cur >= 1500){
 			fastchg_curr = 1500;
@@ -3194,7 +3228,7 @@ static void max77729_notify_work(struct work_struct *work)
 		vote(charger->usb_icl_votable, MAIN_CHG_AICL_VOTER, true,input_curr_limit);
 		vote(charger->fcc_votable, MAX77729_CHG_VOTER, true, fastchg_curr);
 
-		power_supply_changed(charger->psy_usb);
+		power_supply_changed(psy_usb);
 
 		//delay batt_psy uevent update
 		//if (!charger->psy_batt)
@@ -3219,15 +3253,11 @@ static void max77729_adapter_changed_work(struct work_struct *work)
 	chgin_dtls =
 		((chgin_dtls & MAX77729_CHGIN_DTLS) >> MAX77729_CHGIN_DTLS_SHIFT);
 
-	if (!charger->psy_usb) {
-		charger->psy_usb = power_supply_get_by_name("usb");
-		if(!charger->psy_usb)
-		{
-			pr_err("%s get usb psy fail\n", __func__);
-		}
-	}
+	if (!max77729_get_cached_psy(&charger->psy_usb, "usb"))
+		pr_err("%s get usb psy fail\n", __func__);
 	if(!g_usbc_data || !g_usbc_data->muic_data || !g_usbc_data->cc_data)   {
 		pr_err("%s usbc is not ready ignore this plugin\n", __func__);
+		return;
 	}
 
 	/* if(charger->psy_usb) { */
@@ -3277,7 +3307,8 @@ static void max77729_adapter_changed_work(struct work_struct *work)
 					value.intval = SEC_BATTERY_CABLE_TA;
 					real_charger_type = POWER_SUPPLY_TYPE_USB_FLOAT;
 
-					schedule_delayed_work(&charger->redet_work, msecs_to_jiffies(5000));
+					if (READ_ONCE(charger->plugged_in))
+						schedule_delayed_work(&charger->redet_work, msecs_to_jiffies(5000));
 				}else {
 					/* if (dcdtmo){ */
 						/* g_usbc_data->muic_data->dcdtmo++; */
@@ -3308,7 +3339,7 @@ static void max77729_adapter_changed_work(struct work_struct *work)
 				pr_err("adapter error power role is mismatch. \n");
 				value.intval = SEC_BATTERY_CABLE_OTG;
 			}
-			if (charger->irq_aicl_enabled == 1){
+			if (charger->irq_aicl_requested && charger->irq_aicl_enabled == 1){
 				charger->irq_aicl_enabled = 0;
 				disable_irq_nosync(charger->irq_aicl);
 				cancel_delayed_work(&charger->aicl_work);
@@ -3318,7 +3349,7 @@ static void max77729_adapter_changed_work(struct work_struct *work)
 			}
 		} else{
 			if (g_usbc_data->is_hvdcp){
-				if (charger->irq_aicl_enabled == 1){
+				if (charger->irq_aicl_requested && charger->irq_aicl_enabled == 1){
 					charger->irq_aicl_enabled = 0;
 					disable_irq_nosync(charger->irq_aicl);
 					cancel_delayed_work(&charger->aicl_work);
@@ -3327,7 +3358,7 @@ static void max77729_adapter_changed_work(struct work_struct *work)
 				}
 				vote(charger->usb_icl_votable, MAIN_CHG_AICL_VOTER, false, 0);
 			}else
-			if (charger->irq_aicl_enabled == 0) {
+			if (charger->irq_aicl_requested && charger->irq_aicl_enabled == 0) {
 				charger->irq_aicl_enabled = 1;
 				enable_irq(charger->irq_aicl);
 			}
@@ -3341,6 +3372,10 @@ static void max77729_adapter_changed_work(struct work_struct *work)
 		/* if (pvalue.intval != value.intval){ */
 		psy_do_property("bms", set, POWER_SUPPLY_PROP_ONLINE, value);
 		/* } */
+
+		if (charger->real_type == POWER_SUPPLY_TYPE_USB_PD || charger->pd_active) {
+			real_charger_type = POWER_SUPPLY_TYPE_USB_PD;
+		}
 
 		value.intval = real_charger_type > 0 ? 1 : 0;
 		/* power_supply_set_property(charger->psy_usb, */
@@ -3356,9 +3391,6 @@ static void max77729_adapter_changed_work(struct work_struct *work)
 		/* if (charger->real_type != real_charger_type) { */
 			/* charger->real_type = real_charger_type; */
 			/* post_usb_state  = true; */
-			if (charger->real_type == POWER_SUPPLY_TYPE_USB_PD){
-				real_charger_type = POWER_SUPPLY_TYPE_USB_PD;
-			}
 			value.intval = real_charger_type;
 			charger->real_type = real_charger_type;
 			psy_do_property("usb", set, POWER_SUPPLY_PROP_REAL_TYPE, value);
@@ -3372,7 +3404,7 @@ static void max77729_adapter_changed_work(struct work_struct *work)
 		}
 
 		charger->tmr_chgoff = 0;
-		if(g_usbc_data->muic_data->vbusdet) {
+		if(g_usbc_data->muic_data->vbusdet && READ_ONCE(charger->plugged_in)) {
 			/* vote(charger->usb_icl_votable, MAX77729_CHG_VOTER, true, input_curr_limit); */
 			/* vote(charger->fcc_votable, MAX77729_CHG_VOTER, true, fastchg_curr); */
 
@@ -3411,30 +3443,34 @@ static void max77729_period_work(struct work_struct *work)
 	static int notify_count = 0;
 	int batt_curr = 0, batt_volt = 0, batt_ocv = 0, batt_temp=0, fast_mode = 0, batt_soc, raw_soc, batt_id = 1;
 	union power_supply_propval pval ={0, };
+	struct power_supply *psy_bms, *psy_usb;
 	u8 reg_data;
 	int rc = 0;
 
+	if (!READ_ONCE(charger->plugged_in))
+		return;
+
 	if (charger->in_suspend){
 		pr_err("%s : charger is in suspend, i2c is not ready\n", __func__);
-		schedule_delayed_work(&charger->period_work, msecs_to_jiffies(1500));
+		if (READ_ONCE(charger->plugged_in))
+			schedule_delayed_work(&charger->period_work, msecs_to_jiffies(1500));
 		return;
 	}
 
 	max77729_chg_set_wdtmr_kick(charger);
 
- 	if(!charger->psy_bms)
-		charger->psy_bms = power_supply_get_by_name("bms");
+	psy_bms = max77729_get_cached_psy(&charger->psy_bms, "bms");
 
-	if (charger->psy_bms) {
+	if (psy_bms) {
 		pval.intval = SEC_BATTERY_CURRENT_UA;
-		rc = power_supply_get_property(charger->psy_bms, POWER_SUPPLY_PROP_CURRENT_AVG, &pval);
+		rc = power_supply_get_property(psy_bms, POWER_SUPPLY_PROP_CURRENT_AVG, &pval);
 		if (rc < 0) {
 			pr_err("%s : get POWER_SUPPLY_PROP_CURRENT_AVG fail\n", __func__);
 		}
 		batt_curr = pval.intval / 1000;
 
 		pval.intval = SEC_BATTERY_VOLTAGE_AVERAGE;
-		rc = power_supply_get_property(charger->psy_bms, POWER_SUPPLY_PROP_VOLTAGE_AVG, &pval);
+		rc = power_supply_get_property(psy_bms, POWER_SUPPLY_PROP_VOLTAGE_AVG, &pval);
 		if (rc < 0) {
 			pr_err("%s : get POWER_SUPPLY_PROP_CURRENT_AVG fail\n", __func__);
 		}
@@ -3448,20 +3484,20 @@ static void max77729_period_work(struct work_struct *work)
 		/* batt_ocv = pval.intval; */
 		batt_ocv = 0;                  //move ocv printf into soc get function
 
-		rc = power_supply_get_property(charger->psy_bms, POWER_SUPPLY_PROP_FASTCHARGE_MODE, &pval);
+		rc = power_supply_get_property(psy_bms, POWER_SUPPLY_PROP_FASTCHARGE_MODE, &pval);
 		if (rc < 0) {
 			pr_err("%s : get POWER_SUPPLY_PROP_FASTCHARGE_MODE fail\n", __func__);
 		}
 		fast_mode = pval.intval;
 
-		rc = power_supply_get_property(charger->psy_bms, POWER_SUPPLY_PROP_TEMP, &pval);
+		rc = power_supply_get_property(psy_bms, POWER_SUPPLY_PROP_TEMP, &pval);
 		if (rc < 0) {
 			pr_err("%s : get POWER_SUPPLY_PROP_FASTCHARGE_MODE fail\n", __func__);
 		}
 		batt_temp = pval.intval;
 
 		pval.intval = 0;
-		rc = power_supply_get_property(charger->psy_bms, POWER_SUPPLY_PROP_CAPACITY, &pval);
+		rc = power_supply_get_property(psy_bms, POWER_SUPPLY_PROP_CAPACITY, &pval);
 		batt_soc = pval.intval;
 
 		/* pval.intval = SEC_FUELGAUGE_CAPACITY_TYPE_RAW; */
@@ -3469,7 +3505,7 @@ static void max77729_period_work(struct work_struct *work)
 		/* raw_soc = pval.intval; */
 		raw_soc = max77729_chg_read_rawsoc(charger)/10;
 
-		rc = power_supply_get_property(charger->psy_bms, POWER_SUPPLY_PROP_RESISTANCE_ID, &pval);
+		rc = power_supply_get_property(psy_bms, POWER_SUPPLY_PROP_RESISTANCE_ID, &pval);
 		batt_id = pval.intval;
 
  		max77729_read_reg(charger->i2c,
@@ -3478,8 +3514,10 @@ static void max77729_period_work(struct work_struct *work)
 		psy_do_property("battery", get, POWER_SUPPLY_PROP_BATTERY_CHARGING_ENABLED, pval);
 
 		if (batt_id == BATTERY_VENDOR_UNKNOWN){
-			schedule_delayed_work(&charger->period_work, msecs_to_jiffies(10000));
-			schedule_delayed_work(&charger->batt_notify_work, msecs_to_jiffies(11000));
+			if (READ_ONCE(charger->plugged_in)) {
+				schedule_delayed_work(&charger->period_work, msecs_to_jiffies(10000));
+				schedule_delayed_work(&charger->batt_notify_work, msecs_to_jiffies(11000));
+			}
 			return;
 		}
 		if (fast_mode){
@@ -3535,7 +3573,8 @@ static void max77729_period_work(struct work_struct *work)
 						/* max77729_chg_set_mode_state(charger, SEC_BAT_CHG_MODE_CHARGING_OFF); */
 						vote(charger->chgctrl_votable, MAIN_CHG_ENABLE_VOTER, true, SEC_BAT_CHG_MODE_CHARGING_OFF);
 					} else if (batt_curr < 1000){
-						schedule_delayed_work(&charger->period_work, msecs_to_jiffies(1500));
+						if (READ_ONCE(charger->plugged_in))
+							schedule_delayed_work(&charger->period_work, msecs_to_jiffies(1500));
 						return;
 					}
 					/* max77729_write_word(charger->fg_i2c, FULLSOCTHR_REG, 0x5A00); */
@@ -3557,7 +3596,7 @@ static void max77729_period_work(struct work_struct *work)
 				max77729_set_topoff_current(charger, 250);
 				max77729_set_topoff_time(charger, 1);
 
-				if (get_effective_result_locked(charger->fv_votable) >= 4450){
+				if (get_effective_result(charger->fv_votable) >= 4450){
 					if (raw_soc <= 990 && (reg_data & 0xF) == 0x4) {
 						vote(charger->chgctrl_votable, MAIN_CHG_ENABLE_VOTER, true, SEC_BAT_CHG_MODE_CHARGING_OFF);
 						vote(charger->chgctrl_votable, MAIN_CHG_ENABLE_VOTER, true, SEC_BAT_CHG_MODE_CHARGING);
@@ -3599,20 +3638,20 @@ static void max77729_period_work(struct work_struct *work)
 	//notify quick_charge_type
 	if ((charger->real_type == POWER_SUPPLY_TYPE_USB_HVDCP) ||
 		(charger->real_type == POWER_SUPPLY_TYPE_USB_PD)) {
-		if (!charger->psy_usb)
-			charger->psy_usb = power_supply_get_by_name("usb");
+		psy_usb = max77729_get_cached_psy(&charger->psy_usb, "usb");
 		/* pr_err("notify_count:%d\n", notify_count); */
 
 		if (notify_count++ < NOTIFY_COUNT_MAX) {
-			if (charger->psy_usb)
-				power_supply_changed(charger->psy_usb);
+			if (psy_usb)
+				power_supply_changed(psy_usb);
 		} else {
 			notify_count = NOTIFY_COUNT_MAX;
 		}
 
 	}
 
-	schedule_delayed_work(&charger->period_work, msecs_to_jiffies(5000));
+	if (READ_ONCE(charger->plugged_in))
+		schedule_delayed_work(&charger->period_work, msecs_to_jiffies(5000));
 }
 
 static irqreturn_t max77729_sysovlo_irq(int irq, void *data)
@@ -3720,6 +3759,7 @@ static int max77729_charger_parse_dt(struct max77729_charger_data *charger)
 	np = of_find_node_by_name(NULL, "max77729-fuelgauge");
 	if (!np) {
 		pr_err("%s: np(max77729-fuelgauge) NULL\n", __func__);
+		charger->jig_gpio = -EINVAL;
 	} else {
 		charger->jig_low_active = of_property_read_bool(np,
 						"fuelgauge,jig_low_active");
@@ -3727,8 +3767,9 @@ static int max77729_charger_parse_dt(struct max77729_charger_data *charger)
 		if (charger->jig_gpio < 0) {
 			pr_err("%s: error reading jig_gpio = %d\n",
 				__func__, charger->jig_gpio);
-			charger->jig_gpio = 0;
+			charger->jig_gpio = -EINVAL;
 		}
+		of_node_put(np);
 	}
 
 	return ret;
@@ -3938,6 +3979,7 @@ static int max77729_charger_probe(struct platform_device *pdev)
 	charger->wc_pre_current = WC_CURRENT_START;
 	charger->cable_type = SEC_BATTERY_CABLE_NONE;
 	charger->in_suspend = false;
+	charger->jig_gpio = -EINVAL;
 
 	if (max77729_read_reg(max77729->i2c, MAX77729_PMIC_REG_PMICREV, &reg_data) < 0) {
 		pr_err("device not found on this channel (this is not an error)\n");
@@ -4128,8 +4170,10 @@ static int max77729_charger_probe(struct platform_device *pdev)
 	charger->irq_batp = pdata->irq_base + MAX77729_CHG_IRQ_BATP_I;
 	max77729_enable_aicl_irq(charger);
 
-	charger->irq_aicl_enabled = 0;
-	disable_irq_nosync(charger->irq_aicl);
+	if (charger->irq_aicl_requested) {
+		charger->irq_aicl_enabled = 0;
+		disable_irq_nosync(charger->irq_aicl);
+	}
 
 	ret = request_threaded_irq(charger->irq_batp, NULL,
 					max77729_batp_irq, 0,
@@ -4189,6 +4233,9 @@ static int max77729_charger_probe(struct platform_device *pdev)
 	/* max77729_chg_set_wdtmr_kick(charger); */
     /* if (g_usbc_data) */
 		/* max77729_rerun_chgdet(g_usbc_data);   //trigger the next detecion routine */
+	if (!max77729_read_reg(charger->muic, REG_BC_STATUS, &reg_data) &&
+	    (reg_data & BIT_VBUSDet))
+		WRITE_ONCE(charger->plugged_in, true);
  	schedule_delayed_work(&charger->adapter_change_work, msecs_to_jiffies(1500));
      /* schedule_delayed_work(&charger->notify_work, msecs_to_jiffies(10000)); */
 
@@ -4270,7 +4317,7 @@ static int max77729_charger_prepare(struct device *dev)
 {
 	struct max77729_charger_data *charger = dev_get_drvdata(dev);
 
-	pr_info("%s\n", __func__);
+	pr_debug("%s\n", __func__);
 
 	if ((charger->cable_type == SEC_BATTERY_CABLE_USB ||
 		charger->cable_type == SEC_BATTERY_CABLE_TA)
@@ -4304,7 +4351,7 @@ static void max77729_charger_complete(struct device *dev)
 {
 	struct max77729_charger_data *charger = dev_get_drvdata(dev);
 
-	pr_info("%s\n", __func__);
+	pr_debug("%s\n", __func__);
 
 	if (!max77729_get_autoibus(charger))
 		max77729_set_fw_noautoibus(MAX77729_AUTOIBUS_AT_OFF);
@@ -4353,8 +4400,10 @@ static void max77729_charger_shutdown(struct platform_device *pdev)
 #if defined(CONFIG_SEC_FACTORY)
 free_chg:
 #endif
-	if (charger->irq_aicl)
+	if (charger->irq_aicl_requested) {
 		free_irq(charger->irq_aicl, charger);
+		charger->irq_aicl_requested = false;
+	}
 	if (charger->irq_chgin)
 		free_irq(charger->irq_chgin, charger);
 	if (charger->irq_bypass)

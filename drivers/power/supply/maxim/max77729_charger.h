@@ -58,7 +58,7 @@ ssize_t max77729_chg_store_attrs(struct device *dev,
 
 #define MAX77729_CHARGER_ATTR(_name)				\
 {							\
-	.attr = {.name = #_name, .mode = 0664},	\
+	.attr = {.name = #_name, .mode = 0600},	\
 	.show = max77729_chg_show_attrs,			\
 	.store = max77729_chg_store_attrs,			\
 }
@@ -430,6 +430,7 @@ struct max77729_charger_data {
 	int		irq_chgin;
 	int		irq_aicl;
 	int		irq_aicl_enabled;
+	bool		irq_aicl_requested;
 
 	int		wc_current;
 	int		wc_pre_current;
@@ -443,6 +444,7 @@ struct max77729_charger_data {
 	bool uno_on;
 	bool shutdown_delay;
 	bool in_suspend;
+	bool plugged_in;
 
 	int pmic_ver;
 	int float_voltage;
