@@ -432,12 +432,10 @@ void fts_gesture_recovery(struct fts_ts_data *ts_data)
 int fts_gesture_suspend(struct fts_ts_data *ts_data)
 {
     int i = 0;
+    int ret = 0;
     u8 state = 0xFF;
 
     FTS_FUNC_ENTER();
-    if (enable_irq_wake(ts_data->irq)) {
-        FTS_DEBUG("enable_irq_wake(irq:%d) fail", ts_data->irq);
-    }
 
     for (i = 0; i < 5; i++) {
         fts_write_reg(0xD1, 0xFF);
@@ -453,24 +451,45 @@ int fts_gesture_suspend(struct fts_ts_data *ts_data)
             break;
     }
 
-    if (i >= 5)
+    if (i >= 5) {
         FTS_ERROR("make IC enter into gesture(suspend) fail,state:%x", state);
-    else
-        FTS_INFO("Enter into gesture(suspend) successfully");
+        ret = -EIO;
+        goto out;
+    }
 
+    if (!ts_data->irq_wake_enabled) {
+        if (enable_irq_wake(ts_data->irq))
+            FTS_DEBUG("enable_irq_wake(irq:%d) fail", ts_data->irq);
+        else
+            ts_data->irq_wake_enabled = true;
+    }
+
+    FTS_INFO("Enter into gesture(suspend) successfully");
+    ret = 0;
+
+out:
     FTS_FUNC_EXIT();
-    return 0;
+    return ret;
+}
+
+static void fts_gesture_disable_irq_wake(struct fts_ts_data *ts_data)
+{
+    if (!ts_data->irq_wake_enabled)
+        return;
+
+    if (disable_irq_wake(ts_data->irq))
+        FTS_DEBUG("disable_irq_wake(irq:%d) fail", ts_data->irq);
+    else
+        ts_data->irq_wake_enabled = false;
 }
 
 int fts_gesture_resume(struct fts_ts_data *ts_data)
 {
     int i = 0;
+    int ret = 0;
     u8 state = 0xFF;
 
     FTS_FUNC_ENTER();
-    if (disable_irq_wake(ts_data->irq)) {
-        FTS_DEBUG("disable_irq_wake(irq:%d) fail", ts_data->irq);
-    }
 
     for (i = 0; i < 5; i++) {
         fts_write_reg(FTS_REG_GESTURE_EN, DISABLE);
@@ -480,13 +499,18 @@ int fts_gesture_resume(struct fts_ts_data *ts_data)
             break;
     }
 
-    if (i >= 5)
+    if (i >= 5) {
         FTS_ERROR("make IC exit gesture(resume) fail,state:%x", state);
-    else
+        ret = -EIO;
+    } else {
         FTS_INFO("resume from gesture successfully");
+        ret = 0;
+    }
+
+    fts_gesture_disable_irq_wake(ts_data);
 
     FTS_FUNC_EXIT();
-    return 0;
+    return ret;
 }
 #define WAKEUP_OFF 4
 #define WAKEUP_ON 5
@@ -586,6 +610,7 @@ int fts_gesture_exit(struct fts_ts_data *ts_data)
         FTS_FUNC_EXIT();
         return 0;
     }
+    fts_gesture_disable_irq_wake(ts_data);
     if (ts_data->input_dev)
         ts_data->input_dev->event = NULL;
     sysfs_remove_group(&ts_data->dev->kobj, &fts_gesture_group);

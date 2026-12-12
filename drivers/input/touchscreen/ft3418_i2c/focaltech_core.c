@@ -1582,10 +1582,52 @@ static int fts_ts_remove_entry(struct fts_ts_data *ts_data)
     return 0;
 }
 
+/*
+ * fts_ic_hard_recover - bring back an IC that stopped answering on I2C.
+ *
+ * Tries a plain hardware reset first (3 times). If the IC is still silent
+ * it power-cycles the touch supplies and resets once more.
+ */
+static int fts_ic_hard_recover(struct fts_ts_data *ts_data)
+{
+    int i;
+
+    FTS_ERROR("IC not responding, starting hard recovery");
+
+#if FTS_POWER_SOURCE_CUST_EN
+    if (ts_data->power_disabled)
+        fts_power_source_resume(ts_data);
+#endif
+
+    for (i = 0; i < 3; i++) {
+        fts_reset_proc(200);
+        if (!fts_wait_tp_to_valid()) {
+            FTS_INFO("IC recovered by reset (try %d)", i + 1);
+            return 0;
+        }
+    }
+
+#if FTS_POWER_SOURCE_CUST_EN
+    FTS_ERROR("reset did not help, power cycling touch supplies");
+    fts_power_source_suspend(ts_data);
+    msleep(50);
+    fts_power_source_resume(ts_data);
+    fts_reset_proc(200);
+    if (!fts_wait_tp_to_valid()) {
+        FTS_INFO("IC recovered by power cycle");
+        return 0;
+    }
+#endif
+
+    FTS_ERROR("IC still not responding after hard recovery");
+    return -EIO;
+}
+
 static int fts_ts_suspend(struct device *dev)
 {
     int ret = 0;
     struct fts_ts_data *ts_data = fts_data;
+    bool power_suspend = true;
 
     FTS_FUNC_ENTER();
     if (ts_data->suspended) {
@@ -1604,38 +1646,31 @@ static int fts_ts_suspend(struct device *dev)
     fts_esdcheck_suspend();
 #endif
 
-    if (ts_data->gesture_mode) {
-		if (!IS_ERR_OR_NULL(ts_data->vcc_i2c)) {
-                ret = regulator_enable(ts_data->vcc_i2c);
-                if (ret) {
-                    FTS_ERROR("enable vcc_i2c regulator failed,ret=%d", ret);
-                }
-            }
-        fts_gesture_suspend(ts_data);
-    	} else if (ts_data->aod_changed) {
-		if (!IS_ERR_OR_NULL(ts_data->vcc_i2c)) {
-                ret = regulator_enable(ts_data->vcc_i2c);
-                if (ret) {
-                    FTS_ERROR("enable vcc_i2c regulator failed,ret=%d", ret);
-                }
-            }
-        fts_gesture_suspend(ts_data);
+    if (READ_ONCE(ts_data->gesture_mode) || READ_ONCE(ts_data->aod_changed)) {
+        ret = fts_gesture_suspend(ts_data);
+        if (ret < 0) {
+            FTS_ERROR("gesture suspend failed: %d; falling back to power suspend",
+                      ret);
         } else {
+            fts_irq_enable();
+            power_suspend = false;
+        }
+    } else {
         fts_irq_disable();
 
         FTS_INFO("make TP enter into sleep mode");
         ret = fts_write_reg(FTS_REG_POWER_MODE, FTS_REG_POWER_MODE_SLEEP);
         if (ret < 0)
             FTS_ERROR("set TP to sleep mode fail, ret=%d", ret);
+    }
 
-        if (!ts_data->ic_info.is_incell) {
+    if (power_suspend && !ts_data->ic_info.is_incell) {
 #if FTS_POWER_SOURCE_CUST_EN
-            ret = fts_power_source_suspend(ts_data);
-            if (ret < 0) {
-                FTS_ERROR("power enter suspend fail");
-            }
-#endif
+        ret = fts_power_source_suspend(ts_data);
+        if (ret < 0) {
+            FTS_ERROR("power enter suspend fail");
         }
+#endif
     }
 
     fts_release_all_finger();
@@ -1646,6 +1681,7 @@ static int fts_ts_suspend(struct device *dev)
 
 static int fts_ts_resume(struct device *dev)
 {
+    int ret = 0;
     struct fts_ts_data *ts_data = fts_data;
 
     FTS_FUNC_ENTER();
@@ -1665,15 +1701,20 @@ static int fts_ts_resume(struct device *dev)
         fts_reset_proc(200);
     }
 
-    fts_wait_tp_to_valid();
+    if (fts_wait_tp_to_valid() < 0)
+        fts_ic_hard_recover(ts_data);
+
     fts_ex_mode_recovery(ts_data);
 
 #if FTS_ESDCHECK_EN
     fts_esdcheck_resume();
 #endif
 
-    if (ts_data->gesture_mode) {
-        fts_gesture_resume(ts_data);
+    if (READ_ONCE(ts_data->gesture_mode) || READ_ONCE(ts_data->aod_changed) ||
+        ts_data->irq_wake_enabled) {
+        ret = fts_gesture_resume(ts_data);
+        if (ret < 0)
+            FTS_ERROR("gesture resume failed: %d", ret);
     } else {
         fts_irq_enable();
     }

@@ -196,6 +196,7 @@ struct fts_ts_data {
     bool suspended;
     bool fw_loading;
     bool irq_disabled;
+    bool irq_wake_enabled;
     bool power_disabled;
     bool avdd_requested;
     bool glove_mode;
