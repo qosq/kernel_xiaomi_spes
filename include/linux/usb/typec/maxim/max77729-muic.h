@@ -142,6 +142,8 @@ struct max77729_muic_data {
 };
 
 int max77729_bc12_probe(struct max77729_usbc_platform_data *usbc_data);
+void max77729_muic_disable_irqs(struct max77729_usbc_platform_data *usbc_data);
+void max77729_muic_remove(struct max77729_usbc_platform_data *usbc_data);
 int max77729_muic_suspend(struct max77729_usbc_platform_data *usbc_data);
 int max77729_muic_resume(struct max77729_usbc_platform_data *usbc_data);
 #endif /* __MAX77729_MUIC_H__ */

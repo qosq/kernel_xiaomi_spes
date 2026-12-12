@@ -896,21 +896,35 @@ static int max77729_i2c_probe(struct i2c_client *i2c,
 		return -ENOMEM;
 	INIT_WORK(&max77729->fw_work, max77729_usbc_wait_response_q);
 	init_waitqueue_head(&max77729->queue_empty_wait_q);
-    //Brandon it should be modifed based on Xiaomi platform
-	/* max77729->muic = i2c_new_dummy(i2c->adapter, I2C_ADDR_MUIC); */
-
+	/* Brandon it should be modifed based on Xiaomi platform */
 	max77729->muic = i2c_new_dummy(i2c->adapter, I2C_ADDR_MUIC);
+	if (!max77729->muic) {
+		ret = -ENODEV;
+		goto err_destroy_wq;
+	}
 	i2c_set_clientdata(max77729->muic, max77729);
 
 	max77729->charger = i2c_new_dummy(i2c->adapter, I2C_ADDR_CHG);
+	if (!max77729->charger) {
+		ret = -ENODEV;
+		goto err_unregister_muic;
+	}
 	i2c_set_clientdata(max77729->charger, max77729);
 
 	max77729->fuelgauge = i2c_new_dummy(i2c->adapter, I2C_ADDR_FG);
+	if (!max77729->fuelgauge) {
+		ret = -ENODEV;
+		goto err_unregister_charger;
+	}
 	i2c_set_clientdata(max77729->fuelgauge, max77729);
 
 	max77729_usbc_fw_setting(max77729, 0);
 
 	max77729->debug = i2c_new_dummy(i2c->adapter, I2C_ADDR_DEBUG);
+	if (!max77729->debug) {
+		ret = -ENODEV;
+		goto err_unregister_fuelgauge;
+	}
 	i2c_set_clientdata(max77729->debug, max77729);
 	{
  	struct pinctrl *max_pinctrl = NULL;
@@ -956,10 +970,22 @@ err_mfd:
 	max77729_irq_exit(max77729);
 	mfd_remove_devices(max77729->dev);
 err_irq_init:
-	i2c_unregister_device(max77729->muic);
-	i2c_unregister_device(max77729->charger);
-	i2c_unregister_device(max77729->fuelgauge);
-	i2c_unregister_device(max77729->debug);
+	if (max77729->debug)
+		i2c_unregister_device(max77729->debug);
+err_unregister_fuelgauge:
+	if (max77729->fuelgauge)
+		i2c_unregister_device(max77729->fuelgauge);
+err_unregister_charger:
+	if (max77729->charger)
+		i2c_unregister_device(max77729->charger);
+err_unregister_muic:
+	if (max77729->muic)
+		i2c_unregister_device(max77729->muic);
+err_destroy_wq:
+	if (max77729->fw_workqueue) {
+		cancel_work_sync(&max77729->fw_work);
+		destroy_workqueue(max77729->fw_workqueue);
+	}
 err_w_lock:
 	mutex_destroy(&max77729->irq_complete);
 	mutex_destroy(&max77729->i2c_lock);
@@ -971,15 +997,40 @@ err:
 static int max77729_i2c_remove(struct i2c_client *i2c)
 {
 	struct max77729_dev *max77729 = i2c_get_clientdata(i2c);
+	struct max77729_platform_data *pdata;
 
-	device_init_wakeup(max77729->dev, 0);
+	if (!max77729)
+		return 0;
+
+	pdata = max77729->pdata;
+	if (pdata && pdata->wakeup)
+		device_init_wakeup(max77729->dev, 0);
 	max77729_irq_exit(max77729);
 	mfd_remove_devices(max77729->dev);
-	i2c_unregister_device(max77729->muic);
-	i2c_unregister_device(max77729->charger);
-	i2c_unregister_device(max77729->fuelgauge);
-	i2c_unregister_device(max77729->debug);
+
+	if (max77729->fw_workqueue) {
+		cancel_work_sync(&max77729->fw_work);
+		destroy_workqueue(max77729->fw_workqueue);
+	}
+
+	if (pdata && pdata->irq_base >= 0)
+		irq_free_descs(pdata->irq_base, MAX77729_IRQ_NR);
+
+	if (max77729->irq_base)
+		mutex_destroy(&max77729->irqlock);
 	mutex_destroy(&max77729->irq_complete);
+	mutex_destroy(&max77729->i2c_lock);
+
+	if (max77729->muic)
+		i2c_unregister_device(max77729->muic);
+	if (max77729->charger)
+		i2c_unregister_device(max77729->charger);
+	if (max77729->fuelgauge)
+		i2c_unregister_device(max77729->fuelgauge);
+	if (max77729->debug)
+		i2c_unregister_device(max77729->debug);
+
+	i2c_set_clientdata(i2c, NULL);
 	kfree(max77729);
 
 	return 0;

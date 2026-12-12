@@ -508,7 +508,8 @@ void max77729_vbus_turn_on_ctrl(struct max77729_usbc_platform_data *usbc_data, b
 		psy_otg = power_supply_get_by_name("otg");
 		if (psy_otg) {
 			val.intval = enable;
-			ret = psy_otg->desc->set_property(psy_otg, POWER_SUPPLY_PROP_ONLINE, &val);
+			ret = power_supply_set_property(psy_otg, POWER_SUPPLY_PROP_ONLINE, &val);
+			power_supply_put(psy_otg);
 			if (ret == -ENODEV) {
 				pr_err("%s: fail to set power_suppy ONLINE property %d) retry (%d)\n",__func__, ret, count);
 				count--;
@@ -1194,7 +1195,11 @@ void max77729_typec_role(void *data, int datarole)
 	struct typec_partner_desc desc;
 	enum typec_pwr_opmode mode = TYPEC_PWR_MODE_USB;
 
-	if (usbpd_data->partner == NULL) {
+	if (!usbpd_data || IS_ERR_OR_NULL(usbpd_data->port))
+		return;
+
+	if (IS_ERR_OR_NULL(usbpd_data->partner)) {
+		usbpd_data->partner = NULL;
 		msg_maxim("typec_register_partner, typec_power_role=%d typec_data_role=%d",
 				usbpd_data->typec_power_role,usbpd_data->typec_data_role);
 		if (datarole == UFP) {
@@ -1207,6 +1212,11 @@ void max77729_typec_role(void *data, int datarole)
 			typec_set_pwr_role(usbpd_data->port, usbpd_data->typec_power_role);
 			typec_set_data_role(usbpd_data->port, usbpd_data->typec_data_role);
 			usbpd_data->partner = typec_register_partner(usbpd_data->port, &desc);
+			if (IS_ERR(usbpd_data->partner)) {
+				pr_err("%s: failed to register typec partner (%ld)\n",
+				       __func__, PTR_ERR(usbpd_data->partner));
+				usbpd_data->partner = NULL;
+			}
 		} else if (datarole == DFP) {
 			mode = max77729_get_pd_support(usbpd_data);
 			typec_set_pwr_opmode(usbpd_data->port, mode);
@@ -1217,6 +1227,11 @@ void max77729_typec_role(void *data, int datarole)
 			typec_set_pwr_role(usbpd_data->port, usbpd_data->typec_power_role);
 			typec_set_data_role(usbpd_data->port, usbpd_data->typec_data_role);
 			usbpd_data->partner = typec_register_partner(usbpd_data->port, &desc);
+			if (IS_ERR(usbpd_data->partner)) {
+				pr_err("%s: failed to register typec partner (%ld)\n",
+				       __func__, PTR_ERR(usbpd_data->partner));
+				usbpd_data->partner = NULL;
+			}
 		} else
 			msg_maxim("detach case");
 	} else {
@@ -1373,44 +1388,47 @@ int max77729_pd_init(struct max77729_usbc_platform_data *usbc_data)
 	pd_data->wqueue = create_singlethread_workqueue("max77729_pd");
 	if (!pd_data->wqueue) {
 		pr_err("%s: Fail to Create Workqueue\n", __func__);
-		goto err_irq;
+		return -ENOMEM;
 	}
 
 	INIT_DELAYED_WORK(&pd_data->retry_work, max77729_pd_retry_work);
 
 	pd_data->irq_pdmsg = usbc_data->irq_base + MAX77729_PD_IRQ_PDMSG_INT;
-	if (pd_data->irq_pdmsg) {
+	if (pd_data->irq_pdmsg > 0) {
 		ret = request_threaded_irq(pd_data->irq_pdmsg,
 			   NULL, max77729_pdmsg_irq,
 			   0,
 			   "pd-pdmsg-irq", usbc_data);
 		if (ret) {
 			pr_err("%s: Failed to Request IRQ (%d)\n", __func__, ret);
-			goto err_irq;
+			pd_data->irq_pdmsg = 0;
+			goto err_wq;
 		}
 	}
 
 	pd_data->irq_psrdy = usbc_data->irq_base + MAX77729_PD_IRQ_PS_RDY_INT;
-	if (pd_data->irq_psrdy) {
+	if (pd_data->irq_psrdy > 0) {
 		ret = request_threaded_irq(pd_data->irq_psrdy,
 			   NULL, max77729_psrdy_irq,
 			   0,
 			   "pd-psrdy-irq", usbc_data);
 		if (ret) {
 			pr_err("%s: Failed to Request IRQ (%d)\n", __func__, ret);
-			goto err_irq;
+			pd_data->irq_psrdy = 0;
+			goto err_irq_pdmsg;
 		}
 	}
 
 	pd_data->irq_datarole = usbc_data->irq_base + MAX77729_PD_IRQ_DATAROLE_INT;
-	if (pd_data->irq_datarole) {
+	if (pd_data->irq_datarole > 0) {
 		ret = request_threaded_irq(pd_data->irq_datarole,
 			   NULL, max77729_datarole_irq,
 			   0,
 			   "pd-datarole-irq", usbc_data);
 		if (ret) {
 			pr_err("%s: Failed to Request IRQ (%d)\n", __func__, ret);
-			goto err_irq;
+			pd_data->irq_datarole = 0;
+			goto err_irq_psrdy;
 		}
 	}
 
@@ -1422,7 +1440,21 @@ int max77729_pd_init(struct max77729_usbc_platform_data *usbc_data)
 	msg_maxim(" OUT(%d)", pd_data->pd_noti.sink_status.rp_currentlvl);
 	return 0;
 
-err_irq:
-	kfree(pd_data);
+err_irq_psrdy:
+	if (pd_data->irq_psrdy > 0) {
+		free_irq(pd_data->irq_psrdy, usbc_data);
+		pd_data->irq_psrdy = 0;
+	}
+err_irq_pdmsg:
+	if (pd_data->irq_pdmsg > 0) {
+		free_irq(pd_data->irq_pdmsg, usbc_data);
+		pd_data->irq_pdmsg = 0;
+	}
+err_wq:
+	if (pd_data->wqueue) {
+		cancel_delayed_work_sync(&pd_data->retry_work);
+		destroy_workqueue(pd_data->wqueue);
+		pd_data->wqueue = NULL;
+	}
 	return ret;
 }

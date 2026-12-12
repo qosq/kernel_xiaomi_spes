@@ -357,6 +357,10 @@ int max77729_bc12_probe(struct max77729_usbc_platform_data *usbc_data)
 		goto err_return;
 	}
 	mutex_init(&muic_data->muic_mutex);
+	INIT_DELAYED_WORK(&(muic_data->debug_work),
+		max77729_muic_print_reg_log);
+	INIT_DELAYED_WORK(&(muic_data->qc_work),
+		max77729_qc_work);
 	/* muic_data->muic_ws = wakeup_source_register(usbc_data->dev, "muic-irq"); */
 	muic_data->i2c = usbc_data->muic;
 	muic_data->mfd_pdata = mfd_pdata;
@@ -367,7 +371,7 @@ int max77729_bc12_probe(struct max77729_usbc_platform_data *usbc_data)
 
 	muic_data->irq_chgtyp = usbc_data->irq_base
 		+ MAX77729_USBC_IRQ_CHGT_INT;
-	if (muic_data->irq_chgtyp) {
+	if (muic_data->irq_chgtyp > 0) {
 		ret = request_threaded_irq(muic_data->irq_chgtyp,
 				NULL, max77729_chgtype_irq,
 				0,
@@ -375,13 +379,14 @@ int max77729_bc12_probe(struct max77729_usbc_platform_data *usbc_data)
 		if (ret) {
 			pr_err("%s: Failed to Request IRQ (%d)\n",
 				__func__, ret);
-			goto err_irq;
+			muic_data->irq_chgtyp = 0;
+			goto err_muic;
 		}
 	}
 
 	muic_data->irq_dcdtmo = usbc_data->irq_base
 		+ MAX77729_USBC_IRQ_DCD_INT;
-	if (muic_data->irq_dcdtmo) {
+	if (muic_data->irq_dcdtmo > 0) {
 		ret = request_threaded_irq(muic_data->irq_dcdtmo,
 				NULL, max77729_dcdtmo_irq,
 				0,
@@ -389,13 +394,14 @@ int max77729_bc12_probe(struct max77729_usbc_platform_data *usbc_data)
 		if (ret) {
 			pr_err("%s: Failed to Request IRQ (%d)\n",
 				__func__, ret);
-			goto err_irq;
+			muic_data->irq_dcdtmo = 0;
+			goto err_irq_chgtyp;
 		}
 	}
 
 	muic_data->irq_vbadc = usbc_data->irq_base
 		+ MAX77729_USBC_IRQ_VBADC_INT;
-	if (muic_data->irq_vbadc) {
+	if (muic_data->irq_vbadc > 0) {
 		ret = request_threaded_irq(muic_data->irq_vbadc,
 				NULL, max77729_vbadc_irq,
 				0,
@@ -403,37 +409,74 @@ int max77729_bc12_probe(struct max77729_usbc_platform_data *usbc_data)
 		if (ret) {
 			pr_err("%s: Failed to Request IRQ (%d)\n",
 				__func__, ret);
-			goto err_irq;
+			muic_data->irq_vbadc = 0;
+			goto err_irq_dcdtmo;
 		}
 	}
-#if 0
-	muic_data->irq_vbusdet = usbc_data->irq_base
-		+ MAX77729_USBC_IRQ_VBUS_INT;
-	if (muic_data->irq_vbusdet) {
-		ret = request_threaded_irq(muic_data->irq_vbusdet,
-				NULL, max77729_vbusdet_irq,
-				0,
-				"bc-vbusdet-irq", usbc_data);
-		if (ret) {
-			pr_err("%s: Failed to Request IRQ (%d)\n",
-				__func__, ret);
-			goto err_irq;
-		}
-	}
-#endif
-	INIT_DELAYED_WORK(&(muic_data->debug_work),
-		max77729_muic_print_reg_log);
-	INIT_DELAYED_WORK(&(muic_data->qc_work),
-		max77729_qc_work);
-	/* schedule_delayed_work(&(muic_data->debug_work), */
-		/* msecs_to_jiffies(10000)); */
-
 
 	return 0;
-err_irq:
 
+err_irq_dcdtmo:
+	if (muic_data->irq_dcdtmo > 0) {
+		free_irq(muic_data->irq_dcdtmo, usbc_data);
+		muic_data->irq_dcdtmo = 0;
+	}
+err_irq_chgtyp:
+	if (muic_data->irq_chgtyp > 0) {
+		free_irq(muic_data->irq_chgtyp, usbc_data);
+		muic_data->irq_chgtyp = 0;
+	}
+err_muic:
+	cancel_delayed_work_sync(&muic_data->debug_work);
+	cancel_delayed_work_sync(&muic_data->qc_work);
+	mutex_destroy(&muic_data->muic_mutex);
+	usbc_data->muic_data = NULL;
+	g_muic_data = NULL;
 err_return:
 	return ret;
+}
+
+void max77729_muic_disable_irqs(struct max77729_usbc_platform_data *usbc_data)
+{
+	struct max77729_muic_data *muic_data;
+
+	if (!usbc_data || !usbc_data->muic_data)
+		return;
+
+	muic_data = usbc_data->muic_data;
+	if (muic_data->irq_chgtyp > 0)
+		disable_irq(muic_data->irq_chgtyp);
+	if (muic_data->irq_dcdtmo > 0)
+		disable_irq(muic_data->irq_dcdtmo);
+	if (muic_data->irq_vbadc > 0)
+		disable_irq(muic_data->irq_vbadc);
+}
+
+void max77729_muic_remove(struct max77729_usbc_platform_data *usbc_data)
+{
+	struct max77729_muic_data *muic_data;
+
+	if (!usbc_data || !usbc_data->muic_data)
+		return;
+
+	muic_data = usbc_data->muic_data;
+	if (muic_data->irq_vbadc > 0) {
+		free_irq(muic_data->irq_vbadc, usbc_data);
+		muic_data->irq_vbadc = 0;
+	}
+	if (muic_data->irq_dcdtmo > 0) {
+		free_irq(muic_data->irq_dcdtmo, usbc_data);
+		muic_data->irq_dcdtmo = 0;
+	}
+	if (muic_data->irq_chgtyp > 0) {
+		free_irq(muic_data->irq_chgtyp, usbc_data);
+		muic_data->irq_chgtyp = 0;
+	}
+	cancel_delayed_work_sync(&muic_data->debug_work);
+	cancel_delayed_work_sync(&muic_data->qc_work);
+	mutex_destroy(&muic_data->muic_mutex);
+	usbc_data->muic_data = NULL;
+	g_muic_data = NULL;
 }
 int max77729_muic_suspend(struct max77729_usbc_platform_data *usbc_data)
 {

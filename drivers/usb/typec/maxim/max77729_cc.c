@@ -293,6 +293,10 @@ static void max77729_ccstat_irq_handler(void *data, int irq)
 			usbc_data->typec_power_role = TYPEC_SINK;
 
 			max77729_detach_pd(usbc_data);
+			if (!IS_ERR_OR_NULL(usbc_data->partner)) {
+				typec_unregister_partner(usbc_data->partner);
+				usbc_data->partner = NULL;
+			}
 			usbc_data->pd_pr_swap = cc_No_Connection;
 
 			if (irq != CCIC_IRQ_INIT_DETECT)
@@ -380,71 +384,77 @@ int max77729_cc_init(struct max77729_usbc_platform_data *usbc_data)
 	cc_data = usbc_data->cc_data;
 
 	cc_data->irq_vconncop = usbc_data->irq_base + MAX77729_CC_IRQ_VCONNCOP_INT;
-	if (cc_data->irq_vconncop) {
+	if (cc_data->irq_vconncop > 0) {
 		ret = request_threaded_irq(cc_data->irq_vconncop,
 			   NULL, max77729_vconncop_irq,
 			   0,
 			   "cc-vconncop-irq", usbc_data);
 		if (ret) {
 			pr_err("%s: Failed to Request IRQ (%d)\n", __func__, ret);
-			goto err_irq;
+			cc_data->irq_vconncop = 0;
+			return ret;
 		}
 	}
 
 	cc_data->irq_vsafe0v = usbc_data->irq_base + MAX77729_CC_IRQ_VSAFE0V_INT;
-	if (cc_data->irq_vsafe0v) {
+	if (cc_data->irq_vsafe0v > 0) {
 		ret = request_threaded_irq(cc_data->irq_vsafe0v,
 			   NULL, max77729_vsafe0v_irq,
 			   0,
 			   "cc-vsafe0v-irq", usbc_data);
 		if (ret) {
 			pr_err("%s: Failed to Request IRQ (%d)\n", __func__, ret);
-			goto err_irq;
+			cc_data->irq_vsafe0v = 0;
+			goto err_irq_vconncop;
 		}
 	}
 
 	cc_data->irq_ccpinstat = usbc_data->irq_base + MAX77729_CC_IRQ_CCPINSTAT_INT;
-	if (cc_data->irq_ccpinstat) {
+	if (cc_data->irq_ccpinstat > 0) {
 		ret = request_threaded_irq(cc_data->irq_ccpinstat,
 			   NULL, max77729_ccpinstat_irq,
 			   0,
 			   "cc-ccpinstat-irq", usbc_data);
 		if (ret) {
 			pr_err("%s: Failed to Request IRQ (%d)\n", __func__, ret);
-			goto err_irq;
+			cc_data->irq_ccpinstat = 0;
+			goto err_irq_vsafe0v;
 		}
 	}
 	cc_data->irq_ccistat = usbc_data->irq_base + MAX77729_CC_IRQ_CCISTAT_INT;
-	if (cc_data->irq_ccistat) {
+	if (cc_data->irq_ccistat > 0) {
 		ret = request_threaded_irq(cc_data->irq_ccistat,
 			   NULL, max77729_ccistat_irq,
 			   0,
 			   "cc-ccistat-irq", usbc_data);
 		if (ret) {
 			pr_err("%s: Failed to Request IRQ (%d)\n", __func__, ret);
-			goto err_irq;
+			cc_data->irq_ccistat = 0;
+			goto err_irq_ccpinstat;
 		}
 	}
 	cc_data->irq_ccvcnstat = usbc_data->irq_base + MAX77729_CC_IRQ_CCVCNSTAT_INT;
-	if (cc_data->irq_ccvcnstat) {
+	if (cc_data->irq_ccvcnstat > 0) {
 		ret = request_threaded_irq(cc_data->irq_ccvcnstat,
 			   NULL, max77729_ccvnstat_irq,
 			   0,
 			   "cc-ccvcnstat-irq", usbc_data);
 		if (ret) {
 			pr_err("%s: Failed to Request IRQ (%d)\n", __func__, ret);
-			goto err_irq;
+			cc_data->irq_ccvcnstat = 0;
+			goto err_irq_ccistat;
 		}
 	}
 	cc_data->irq_ccstat = usbc_data->irq_base + MAX77729_CC_IRQ_CCSTAT_INT;
-	if (cc_data->irq_ccstat) {
+	if (cc_data->irq_ccstat > 0) {
 		ret = request_threaded_irq(cc_data->irq_ccstat,
 			   NULL, max77729_ccstat_irq,
 			   0,
 			   "cc-ccstat-irq", usbc_data);
 		if (ret) {
 			pr_err("%s: Failed to Request IRQ (%d)\n", __func__, ret);
-			goto err_irq;
+			cc_data->irq_ccstat = 0;
+			goto err_irq_ccvcnstat;
 		}
 	}
 	/* check CC Pin state for cable attach booting scenario */
@@ -453,8 +463,31 @@ int max77729_cc_init(struct max77729_usbc_platform_data *usbc_data)
 
 	return 0;
 
-err_irq:
-	kfree(cc_data);
+err_irq_ccvcnstat:
+	if (cc_data->irq_ccvcnstat > 0) {
+		free_irq(cc_data->irq_ccvcnstat, usbc_data);
+		cc_data->irq_ccvcnstat = 0;
+	}
+err_irq_ccistat:
+	if (cc_data->irq_ccistat > 0) {
+		free_irq(cc_data->irq_ccistat, usbc_data);
+		cc_data->irq_ccistat = 0;
+	}
+err_irq_ccpinstat:
+	if (cc_data->irq_ccpinstat > 0) {
+		free_irq(cc_data->irq_ccpinstat, usbc_data);
+		cc_data->irq_ccpinstat = 0;
+	}
+err_irq_vsafe0v:
+	if (cc_data->irq_vsafe0v > 0) {
+		free_irq(cc_data->irq_vsafe0v, usbc_data);
+		cc_data->irq_vsafe0v = 0;
+	}
+err_irq_vconncop:
+	if (cc_data->irq_vconncop > 0) {
+		free_irq(cc_data->irq_vconncop, usbc_data);
+		cc_data->irq_vconncop = 0;
+	}
 	return ret;
 
 }

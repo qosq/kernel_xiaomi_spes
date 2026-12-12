@@ -2260,6 +2260,24 @@ static void max77729_usbc_clear_fw_queue(struct max77729_usbc_platform_data *usb
 	max77729_usbc_opcode_write(usbc_data, &write_data);
 }
 
+static void max77729_usbc_drain_queue(struct max77729_usbc_platform_data *usbc_data)
+{
+	usbc_cmd_data cmd_data;
+	usbc_cmd_queue_t *cmd_queue = &(usbc_data->usbc_cmd_queue);
+
+	mutex_lock(&usbc_data->op_lock);
+	while (!is_empty_usbc_cmd_queue(cmd_queue)) {
+		init_usbc_cmd_data(&cmd_data);
+		dequeue_usbc_cmd(cmd_queue, &cmd_data);
+	}
+	if (usbc_data->max77729) {
+		usbc_data->max77729->is_usbc_queue = 0;
+		wake_up(&usbc_data->max77729->queue_empty_wait_q);
+	}
+	usbc_data->opcode_stamp = 0;
+	mutex_unlock(&usbc_data->op_lock);
+}
+
 void max77729_usbc_clear_queue(struct max77729_usbc_platform_data *usbc_data)
 {
 	usbc_cmd_data cmd_data;
@@ -2986,129 +3004,241 @@ skip:
 	return IRQ_HANDLED;
 }
 
+static void max77729_free_usbc_irqs(struct max77729_usbc_platform_data *usbc_data)
+{
+	if (usbc_data->irq_vir0 > 0) {
+		free_irq(usbc_data->irq_vir0, usbc_data);
+		usbc_data->irq_vir0 = 0;
+	}
+	if (usbc_data->irq_vdm6 > 0) {
+		free_irq(usbc_data->irq_vdm6, usbc_data);
+		usbc_data->irq_vdm6 = 0;
+	}
+	if (usbc_data->irq_vdm5 > 0) {
+		free_irq(usbc_data->irq_vdm5, usbc_data);
+		usbc_data->irq_vdm5 = 0;
+	}
+	if (usbc_data->irq_vdm4 > 0) {
+		free_irq(usbc_data->irq_vdm4, usbc_data);
+		usbc_data->irq_vdm4 = 0;
+	}
+	if (usbc_data->irq_vdm3 > 0) {
+		free_irq(usbc_data->irq_vdm3, usbc_data);
+		usbc_data->irq_vdm3 = 0;
+	}
+	if (usbc_data->irq_vdm2 > 0) {
+		free_irq(usbc_data->irq_vdm2, usbc_data);
+		usbc_data->irq_vdm2 = 0;
+	}
+	if (usbc_data->irq_vdm1 > 0) {
+		free_irq(usbc_data->irq_vdm1, usbc_data);
+		usbc_data->irq_vdm1 = 0;
+	}
+	if (usbc_data->irq_vdm0 > 0) {
+		free_irq(usbc_data->irq_vdm0, usbc_data);
+		usbc_data->irq_vdm0 = 0;
+	}
+	if (usbc_data->irq_sysmsg > 0) {
+		free_irq(usbc_data->irq_sysmsg, usbc_data);
+		usbc_data->irq_sysmsg = 0;
+	}
+	if (usbc_data->irq_apcmd > 0) {
+		free_irq(usbc_data->irq_apcmd, usbc_data);
+		usbc_data->irq_apcmd = 0;
+	}
+}
+
+static void max77729_free_pd_irqs(struct max77729_usbc_platform_data *usbc_data)
+{
+	struct max77729_pd_data *pd_data = usbc_data->pd_data;
+
+	if (!pd_data)
+		return;
+
+	if (pd_data->irq_datarole > 0) {
+		free_irq(pd_data->irq_datarole, usbc_data);
+		pd_data->irq_datarole = 0;
+	}
+	if (pd_data->irq_psrdy > 0) {
+		free_irq(pd_data->irq_psrdy, usbc_data);
+		pd_data->irq_psrdy = 0;
+	}
+	if (pd_data->irq_pdmsg > 0) {
+		free_irq(pd_data->irq_pdmsg, usbc_data);
+		pd_data->irq_pdmsg = 0;
+	}
+}
+
+static void max77729_free_cc_irqs(struct max77729_usbc_platform_data *usbc_data)
+{
+	struct max77729_cc_data *cc_data = usbc_data->cc_data;
+
+	if (!cc_data)
+		return;
+
+	if (cc_data->irq_ccstat > 0) {
+		free_irq(cc_data->irq_ccstat, usbc_data);
+		cc_data->irq_ccstat = 0;
+	}
+	if (cc_data->irq_ccvcnstat > 0) {
+		free_irq(cc_data->irq_ccvcnstat, usbc_data);
+		cc_data->irq_ccvcnstat = 0;
+	}
+	if (cc_data->irq_ccistat > 0) {
+		free_irq(cc_data->irq_ccistat, usbc_data);
+		cc_data->irq_ccistat = 0;
+	}
+	if (cc_data->irq_ccpinstat > 0) {
+		free_irq(cc_data->irq_ccpinstat, usbc_data);
+		cc_data->irq_ccpinstat = 0;
+	}
+	if (cc_data->irq_vsafe0v > 0) {
+		free_irq(cc_data->irq_vsafe0v, usbc_data);
+		cc_data->irq_vsafe0v = 0;
+	}
+	if (cc_data->irq_vconncop > 0) {
+		free_irq(cc_data->irq_vconncop, usbc_data);
+		cc_data->irq_vconncop = 0;
+	}
+}
+
 int max77729_init_irq_handler(struct max77729_usbc_platform_data *usbc_data)
 {
 	int ret = 0;
 	usbc_data->irq_apcmd = usbc_data->irq_base + MAX77729_USBC_IRQ_APC_INT;
-	if (usbc_data->irq_apcmd) {
+	if (usbc_data->irq_apcmd > 0) {
 		ret = request_threaded_irq(usbc_data->irq_apcmd,
 			   NULL, max77729_apcmd_irq,
 			   0,
 			   "usbc-apcmd-irq", usbc_data);
 		if (ret) {
 			pr_err("%s: Failed to Request IRQ (%d)\n", __func__, ret);
-			return ret;
+			usbc_data->irq_apcmd = 0;
+			goto err_irq;
 		}
 	}
 
 	usbc_data->irq_sysmsg = usbc_data->irq_base + MAX77729_USBC_IRQ_SYSM_INT;
-	if (usbc_data->irq_sysmsg) {
+	if (usbc_data->irq_sysmsg > 0) {
 		ret = request_threaded_irq(usbc_data->irq_sysmsg,
 			   NULL, max77729_sysmsg_irq,
 			   0,
 			   "usbc-sysmsg-irq", usbc_data);
 		if (ret) {
 			pr_err("%s: Failed to Request IRQ (%d)\n", __func__, ret);
-			return ret;
+			usbc_data->irq_sysmsg = 0;
+			goto err_irq;
 		}
 	}
 
 	usbc_data->irq_vdm0 = usbc_data->irq_base + MAX77729_IRQ_VDM_DISCOVER_ID_INT;
-	if (usbc_data->irq_vdm0) {
+	if (usbc_data->irq_vdm0 > 0) {
 		ret = request_threaded_irq(usbc_data->irq_vdm0,
 			   NULL, max77729_vdm_identity_irq,
 			   0,
 			   "usbc-vdm0-irq", usbc_data);
 		if (ret) {
 			pr_err("%s: Failed to Request IRQ (%d)\n", __func__, ret);
-			return ret;
+			usbc_data->irq_vdm0 = 0;
+			goto err_irq;
 		}
 	}
 
 	usbc_data->irq_vdm1 = usbc_data->irq_base + MAX77729_IRQ_VDM_DISCOVER_SVIDS_INT;
-	if (usbc_data->irq_vdm1) {
+	if (usbc_data->irq_vdm1 > 0) {
 		ret = request_threaded_irq(usbc_data->irq_vdm1,
 			   NULL, max77729_vdm_svids_irq,
 			   0,
 			   "usbc-vdm1-irq", usbc_data);
 		if (ret) {
 			pr_err("%s: Failed to Request IRQ (%d)\n", __func__, ret);
-			return ret;
+			usbc_data->irq_vdm1 = 0;
+			goto err_irq;
 		}
 	}
 
 	usbc_data->irq_vdm2 = usbc_data->irq_base + MAX77729_IRQ_VDM_DISCOVER_MODES_INT;
-	if (usbc_data->irq_vdm2) {
+	if (usbc_data->irq_vdm2 > 0) {
 		ret = request_threaded_irq(usbc_data->irq_vdm2,
 			   NULL, max77729_vdm_discover_mode_irq,
 			   0,
 			   "usbc-vdm2-irq", usbc_data);
 		if (ret) {
 			pr_err("%s: Failed to Request IRQ (%d)\n", __func__, ret);
-			return ret;
+			usbc_data->irq_vdm2 = 0;
+			goto err_irq;
 		}
 	}
 
 	usbc_data->irq_vdm3 = usbc_data->irq_base + MAX77729_IRQ_VDM_ENTER_MODE_INT;
-	if (usbc_data->irq_vdm3) {
+	if (usbc_data->irq_vdm3 > 0) {
 		ret = request_threaded_irq(usbc_data->irq_vdm3,
 			   NULL, max77729_vdm_enter_mode_irq,
 			   0,
 			   "usbc-vdm3-irq", usbc_data);
 		if (ret) {
 			pr_err("%s: Failed to Request IRQ (%d)\n", __func__, ret);
-			return ret;
+			usbc_data->irq_vdm3 = 0;
+			goto err_irq;
 		}
 	}
 
 	usbc_data->irq_vdm4 = usbc_data->irq_base + MAX77729_IRQ_VDM_DP_STATUS_UPDATE_INT;
-	if (usbc_data->irq_vdm4) {
+	if (usbc_data->irq_vdm4 > 0) {
 		ret = request_threaded_irq(usbc_data->irq_vdm4,
 			   NULL, max77729_vdm_dp_status_irq,
 			   0,
 			   "usbc-vdm4-irq", usbc_data);
 		if (ret) {
 			pr_err("%s: Failed to Request IRQ (%d)\n", __func__, ret);
-			return ret;
+			usbc_data->irq_vdm4 = 0;
+			goto err_irq;
 		}
 	}
 
 	usbc_data->irq_vdm5 = usbc_data->irq_base + MAX77729_IRQ_VDM_DP_CONFIGURE_INT;
-	if (usbc_data->irq_vdm5) {
+	if (usbc_data->irq_vdm5 > 0) {
 		ret = request_threaded_irq(usbc_data->irq_vdm5,
 			   NULL, max77729_vdm_dp_configure_irq,
 			   0,
 			   "usbc-vdm5-irq", usbc_data);
 		if (ret) {
 			pr_err("%s: Failed to Request IRQ (%d)\n", __func__, ret);
-			return ret;
+			usbc_data->irq_vdm5 = 0;
+			goto err_irq;
 		}
 	}
 
 	usbc_data->irq_vdm6 = usbc_data->irq_base + MAX77729_IRQ_VDM_ATTENTION_INT;
-	if (usbc_data->irq_vdm6) {
+	if (usbc_data->irq_vdm6 > 0) {
 		ret = request_threaded_irq(usbc_data->irq_vdm6,
 			   NULL, max77729_vdm_attention_irq,
 			   0,
 			   "usbc-vdm6-irq", usbc_data);
 		if (ret) {
 			pr_err("%s: Failed to Request IRQ (%d)\n", __func__, ret);
-			return ret;
+			usbc_data->irq_vdm6 = 0;
+			goto err_irq;
 		}
 	}
 
 	usbc_data->irq_vir0 = usbc_data->irq_base + MAX77729_VIR_IRQ_ALTERROR_INT;
-	if (usbc_data->irq_vir0) {
+	if (usbc_data->irq_vir0 > 0) {
 		ret = request_threaded_irq(usbc_data->irq_vir0,
 			   NULL, max77729_vir_altmode_irq,
 			   0,
 			   "usbc-vir0-irq", usbc_data);
 		if (ret) {
 			pr_err("%s: Failed to Request IRQ (%d)\n", __func__, ret);
-			return ret;
+			usbc_data->irq_vir0 = 0;
+			goto err_irq;
 		}
 	}
 
+	return 0;
+
+err_irq:
+	max77729_free_usbc_irqs(usbc_data);
 	return ret;
 }
 
@@ -3234,33 +3364,38 @@ static int max77729_port_type_set(const struct typec_capability *cap, enum typec
 	return 0;
 }
 
+static void max_adapter_device_release(struct device *dev)
+{
+	struct max_adapter_device *adapter_dev =
+		container_of(dev, struct max_adapter_device, dev);
+
+	kfree(adapter_dev);
+}
+
 /**
  * max_adapter_device_register - Register a adapter_device
  * @parent: Parent device
- * @cap: Description of the port
  *
- * Registers a device for adapter_device described in @cap.
- *
- * Returns handle to the port on success or ERR_PTR on failure.
+ * Returns &struct max_adapter_device pointer, or ERR_PTR() on error.
  */
 struct max_adapter_device *max_adapter_device_register(struct device *parent)
 {
-	struct max_adapter_device *adapter_dev = NULL;
+	struct max_adapter_device *adapter_dev;
 	int ret;
 
-	dev_err(parent, "max_adapter_device_register\n");
 	adapter_dev = kzalloc(sizeof(*adapter_dev), GFP_KERNEL);
 	if (!adapter_dev)
 		return ERR_PTR(-ENOMEM);
 
 	adapter_dev->dev.class = max_adapter_class;
 	adapter_dev->dev.parent = parent;
+	adapter_dev->dev.release = max_adapter_device_release;
 	dev_set_name(&adapter_dev->dev, "%s", "pd_adapter");
 
 	ret = device_register(&adapter_dev->dev);
 	if (ret) {
 		dev_err(parent, "failed to register cable (%d)\n", ret);
-		kfree(adapter_dev);
+		put_device(&adapter_dev->dev);
 		return ERR_PTR(ret);
 	}
 
@@ -3276,7 +3411,7 @@ EXPORT_SYMBOL_GPL(max_adapter_device_register);
  */
 void max_adapter_device_unregister(struct max_adapter_device *adapter_dev)
 {
-	if (!adapter_dev)
+	if (IS_ERR_OR_NULL(adapter_dev))
 		return;
 
 	device_unregister(&adapter_dev->dev);
@@ -3295,7 +3430,6 @@ static int max77729_usbc_probe(struct platform_device *pdev)
 	if (!usbc_data)
 		return -ENOMEM;
 
-	max77729->check_usbc_opcode_queue = check_usbc_opcode_queue;
 	usbc_data->dev = pdev->dev.parent;
 	usbc_data->max77729 = max77729;
 	usbc_data->muic = max77729->muic;
@@ -3305,12 +3439,16 @@ static int max77729_usbc_probe(struct platform_device *pdev)
 	usbc_data->irq_base = pdata->irq_base;
 
 	usbc_data->pd_data = kzalloc(sizeof(struct max77729_pd_data), GFP_KERNEL);
-	if (!usbc_data->pd_data)
-		return -ENOMEM;
+	if (!usbc_data->pd_data) {
+		ret = -ENOMEM;
+		goto err_free_usbc;
+	}
 
 	usbc_data->cc_data = kzalloc(sizeof(struct max77729_cc_data), GFP_KERNEL);
-	if (!usbc_data->cc_data)
-		return -ENOMEM;
+	if (!usbc_data->cc_data) {
+		ret = -ENOMEM;
+		goto err_free_pd;
+	}
 
 	platform_set_drvdata(pdev, usbc_data);
 
@@ -3329,15 +3467,6 @@ static int max77729_usbc_probe(struct platform_device *pdev)
 	usbc_data->vconn_en = 1;
 	usbc_data->cc_pin_status = NO_DETERMINATION;
 
-	/* pd->typec_caps.type = TYPEC_PORT_DRP; */
-	/* pd->typec_caps.data = TYPEC_PORT_DRD; */
-	/* pd->typec_caps.revision = 0x0130; */
-	/* pd->typec_caps.pd_revision = 0x0300; */
-	/* pd->typec_caps.dr_set = usbpd_typec_dr_set; */
-	/* pd->typec_caps.pr_set = usbpd_typec_pr_set; */
-	/* pd->typec_caps.port_type_set = usbpd_typec_port_type_set; */
-	/* pd->partner_desc.identity = &pd->partner_identity; */
-
  	usbc_data->typec_cap.revision = 0x0130;
 	usbc_data->typec_cap.pd_revision = 0x300;
 	usbc_data->typec_cap.prefer_role = TYPEC_NO_PREFERRED_ROLE;
@@ -3352,23 +3481,6 @@ static int max77729_usbc_probe(struct platform_device *pdev)
 	usbc_data->typec_power_role = TYPEC_SINK;
 	usbc_data->typec_try_state_change = TRY_ROLE_SWAP_NONE;
 	usbc_data->typec_try_pps_enable = TRY_PPS_NONE;
-
-	usbc_data->port = typec_register_port(usbc_data->dev, &usbc_data->typec_cap);
-	if (IS_ERR(usbc_data->port))
-		pr_err("unable to register typec_register_port\n");
-	else
-		msg_maxim("success typec_register_port port=%pK", usbc_data->port);
-
-	max_adapter_class = class_create(THIS_MODULE, "Charging_Adapter");
-	if (IS_ERR(max_adapter_class)) {
-		return PTR_ERR(max_adapter_class);
-	}
-	max_adapter_class->dev_groups = max77729_groups;
-	usbc_data->adapter_dev = max_adapter_device_register(usbc_data->dev);
-	if (IS_ERR_OR_NULL(usbc_data->adapter_dev)) {
-		ret = PTR_ERR(usbc_data->adapter_dev);
-		goto err_register_max_adapter_dev;
-	}
 
 	init_completion(&usbc_data->typec_reverse_completion);
 
@@ -3388,9 +3500,35 @@ static int max77729_usbc_probe(struct platform_device *pdev)
 	init_completion(&usbc_data->uvdm_longpacket_out_wait);
 	INIT_WORK(&usbc_data->fw_update_work,
 			max77729_firmware_update_sysfs_work);
+	INIT_DELAYED_WORK(&usbc_data->vbus_hard_reset_work,
+			vbus_control_hard_reset);
+	init_waitqueue_head(&usbc_data->host_turn_on_wait_q);
+	init_waitqueue_head(&usbc_data->device_add_wait_q);
+	usbc_data->host_turn_on_wait_time = 3;
 
+	usbc_data->port = typec_register_port(usbc_data->dev, &usbc_data->typec_cap);
+	if (IS_ERR(usbc_data->port)) {
+		ret = PTR_ERR(usbc_data->port);
+		pr_err("unable to register typec_register_port (%d)\n", ret);
+		usbc_data->port = NULL;
+		goto err_destroy_mutex;
+	}
+	msg_maxim("success typec_register_port port=%pK", usbc_data->port);
 
-	g_usbc_data = usbc_data;
+	max_adapter_class = class_create(THIS_MODULE, "Charging_Adapter");
+	if (IS_ERR(max_adapter_class)) {
+		ret = PTR_ERR(max_adapter_class);
+		max_adapter_class = NULL;
+		goto err_unregister_port;
+	}
+	max_adapter_class->dev_groups = max77729_groups;
+	usbc_data->adapter_dev = max_adapter_device_register(usbc_data->dev);
+	if (IS_ERR_OR_NULL(usbc_data->adapter_dev)) {
+		ret = usbc_data->adapter_dev ? PTR_ERR(usbc_data->adapter_dev) : -ENOMEM;
+		usbc_data->adapter_dev = NULL;
+		goto err_destroy_class;
+	}
+
  	/*
 	 * associate extcon with the parent dev as it could have a DT
 	 * node which will be useful for extcon_get_edev_by_phandle()
@@ -3398,12 +3536,14 @@ static int max77729_usbc_probe(struct platform_device *pdev)
 	usbc_data->extcon = devm_extcon_dev_allocate(usbc_data->dev, extcon_cable);
 	if (IS_ERR(usbc_data->extcon)) {
 		ret = PTR_ERR(usbc_data->extcon);
-		/* goto put_psy; */
+		usbc_data->extcon = NULL;
+		goto err_unregister_adapter;
 	}
 
 	ret = devm_extcon_dev_register(usbc_data->dev, usbc_data->extcon);
 	if (ret) {
-		/* goto put_psy; */
+		pr_err("failed to register extcon device (%d)\n", ret);
+		goto err_unregister_adapter;
 	}
 
 	/* Support reporting polarity and speed via properties */
@@ -3418,34 +3558,82 @@ static int max77729_usbc_probe(struct platform_device *pdev)
 	extcon_set_property_capability(usbc_data->extcon, EXTCON_USB_HOST,
 			EXTCON_PROP_USB_SS);
 
+	g_usbc_data = usbc_data;
+	max77729->check_usbc_opcode_queue = check_usbc_opcode_queue;
+
 	max77729_get_version_info(usbc_data);
-	max77729_init_irq_handler(usbc_data);
-	max77729_bc12_probe(usbc_data);
-	max77729_cc_init(usbc_data);
-	max77729_pd_init(usbc_data);
+	ret = max77729_init_irq_handler(usbc_data);
+	if (ret)
+		goto err_clear_global;
+
+	ret = max77729_bc12_probe(usbc_data);
+	if (ret)
+		goto err_free_usbc_irqs;
+
+	ret = max77729_cc_init(usbc_data);
+	if (ret)
+		goto err_muic_remove;
+
+	ret = max77729_pd_init(usbc_data);
+	if (ret)
+		goto err_free_cc_irqs;
+
 	max77729_write_reg(usbc_data->muic, REG_PD_INT_M, 0x1C);
 	max77729_write_reg(usbc_data->muic, REG_VDM_INT_M, 0xFF);
 	max77729_init_opcode(usbc_data, 1);                   //harry change it for alt mode enable
-	INIT_DELAYED_WORK(&usbc_data->vbus_hard_reset_work,
-				vbus_control_hard_reset);
 	/* turn on the VBUS automatically. */
 	max77729->cc_booting_complete = 1;
 	max77729_usbc_umask_irq(usbc_data);
-	init_waitqueue_head(&usbc_data->host_turn_on_wait_q);
-	init_waitqueue_head(&usbc_data->device_add_wait_q);
-	usbc_data->host_turn_on_wait_time = 3;
 
 	usbc_data->cc_open_req = 1;
 
-//	schedule_delayed_work(&usbc_data->fw_update_work,
-//			msecs_to_jiffies(10000));
 	msg_maxim("probing Complete..");
 
 	return 0;
 
-err_register_max_adapter_dev:
+err_free_cc_irqs:
+	max77729_free_cc_irqs(usbc_data);
+err_muic_remove:
+	max77729_muic_remove(usbc_data);
+err_free_usbc_irqs:
+	max77729_free_usbc_irqs(usbc_data);
+err_clear_global:
+	max77729->cc_booting_complete = 0;
+	max77729->check_usbc_opcode_queue = NULL;
+	g_usbc_data = NULL;
+	cancel_work_sync(&usbc_data->fw_update_work);
+	cancel_delayed_work_sync(&usbc_data->vbus_hard_reset_work);
+	if (!IS_ERR_OR_NULL(usbc_data->partner)) {
+		typec_unregister_partner(usbc_data->partner);
+		usbc_data->partner = NULL;
+	}
+	if (usbc_data->usb_psy) {
+		power_supply_put(usbc_data->usb_psy);
+		usbc_data->usb_psy = NULL;
+	}
+	max77729_usbc_drain_queue(usbc_data);
+err_unregister_adapter:
 	max_adapter_device_unregister(usbc_data->adapter_dev);
-
+	usbc_data->adapter_dev = NULL;
+err_destroy_class:
+	if (!IS_ERR_OR_NULL(max_adapter_class)) {
+		class_destroy(max_adapter_class);
+		max_adapter_class = NULL;
+	}
+err_unregister_port:
+	if (!IS_ERR_OR_NULL(usbc_data->port)) {
+		typec_unregister_port(usbc_data->port);
+		usbc_data->port = NULL;
+	}
+err_destroy_mutex:
+	mutex_destroy(&usbc_data->vdm_lock);
+	mutex_destroy(&usbc_data->op_lock);
+	kfree(usbc_data->cc_data);
+err_free_pd:
+	kfree(usbc_data->pd_data);
+err_free_usbc:
+	platform_set_drvdata(pdev, NULL);
+	kfree(usbc_data);
 	return ret;
 }
 
@@ -3453,36 +3641,61 @@ static int max77729_usbc_remove(struct platform_device *pdev)
 {
 	struct max77729_usbc_platform_data *usbc_data = platform_get_drvdata(pdev);
 
-	class_destroy(max_adapter_class);
+	if (!usbc_data)
+		return 0;
+
+	usbc_data->shut_down = 1;
+	max77729_usbc_mask_irq(usbc_data);
+	if (usbc_data->max77729) {
+		usbc_data->max77729->cc_booting_complete = 0;
+		usbc_data->max77729->check_usbc_opcode_queue = NULL;
+	}
+
+	max77729_free_usbc_irqs(usbc_data);
+	max77729_free_pd_irqs(usbc_data);
+	max77729_free_cc_irqs(usbc_data);
+	max77729_muic_remove(usbc_data);
+
+	max_adapter_device_unregister(usbc_data->adapter_dev);
+	usbc_data->adapter_dev = NULL;
+	if (!IS_ERR_OR_NULL(max_adapter_class)) {
+		class_destroy(max_adapter_class);
+		max_adapter_class = NULL;
+	}
+
+	if (!IS_ERR_OR_NULL(usbc_data->partner)) {
+		typec_unregister_partner(usbc_data->partner);
+		usbc_data->partner = NULL;
+	}
+	if (!IS_ERR_OR_NULL(usbc_data->port)) {
+		typec_unregister_port(usbc_data->port);
+		usbc_data->port = NULL;
+	}
+
+	cancel_work_sync(&usbc_data->fw_update_work);
+	cancel_delayed_work_sync(&usbc_data->vbus_hard_reset_work);
+	if (usbc_data->pd_data) {
+		cancel_delayed_work_sync(&usbc_data->pd_data->retry_work);
+		if (usbc_data->pd_data->wqueue) {
+			destroy_workqueue(usbc_data->pd_data->wqueue);
+			usbc_data->pd_data->wqueue = NULL;
+		}
+	}
+
+	g_usbc_data = NULL;
+	if (usbc_data->usb_psy) {
+		power_supply_put(usbc_data->usb_psy);
+		usbc_data->usb_psy = NULL;
+	}
+
+	max77729_usbc_drain_queue(usbc_data);
+	mutex_destroy(&usbc_data->vdm_lock);
+	mutex_destroy(&usbc_data->op_lock);
 	kfree(usbc_data->hmd_list);
 	usbc_data->hmd_list = NULL;
-	mutex_destroy(&usbc_data->hmd_power_lock);
-	mutex_destroy(&usbc_data->op_lock);
-	mutex_destroy(&usbc_data->vdm_lock);
-	free_irq(usbc_data->irq_apcmd, usbc_data);
-	free_irq(usbc_data->irq_sysmsg, usbc_data);
-	free_irq(usbc_data->irq_vdm0, usbc_data);
-	free_irq(usbc_data->irq_vdm1, usbc_data);
-	free_irq(usbc_data->irq_vdm2, usbc_data);
-	free_irq(usbc_data->irq_vdm3, usbc_data);
-	free_irq(usbc_data->irq_vdm4, usbc_data);
-	free_irq(usbc_data->irq_vdm5, usbc_data);
-	free_irq(usbc_data->irq_vdm6, usbc_data);
-	free_irq(usbc_data->irq_vdm7, usbc_data);
-	free_irq(usbc_data->pd_data->irq_pdmsg, usbc_data);
-	free_irq(usbc_data->pd_data->irq_datarole, usbc_data);
-	free_irq(usbc_data->pd_data->irq_ssacc, usbc_data);
-	free_irq(usbc_data->pd_data->irq_fct_id, usbc_data);
-	free_irq(usbc_data->cc_data->irq_vconncop, usbc_data);
-	free_irq(usbc_data->cc_data->irq_vsafe0v, usbc_data);
-	free_irq(usbc_data->cc_data->irq_detabrt, usbc_data);
-	free_irq(usbc_data->cc_data->irq_vconnsc, usbc_data);
-	free_irq(usbc_data->cc_data->irq_ccpinstat, usbc_data);
-	free_irq(usbc_data->cc_data->irq_ccistat, usbc_data);
-	free_irq(usbc_data->cc_data->irq_ccvcnstat, usbc_data);
-	free_irq(usbc_data->cc_data->irq_ccstat, usbc_data);
 	kfree(usbc_data->cc_data);
 	kfree(usbc_data->pd_data);
+	platform_set_drvdata(pdev, NULL);
 	kfree(usbc_data);
 	return 0;
 }
@@ -3526,28 +3739,49 @@ static int max77729_usbc_resume(struct device *dev)
 
 static void max77729_usbc_disable_irq(struct max77729_usbc_platform_data *usbc_data)
 {
-	disable_irq(usbc_data->irq_apcmd);
-	disable_irq(usbc_data->irq_sysmsg);
-	disable_irq(usbc_data->irq_vdm0);
-	disable_irq(usbc_data->irq_vdm1);
-	disable_irq(usbc_data->irq_vdm2);
-	disable_irq(usbc_data->irq_vdm3);
-	disable_irq(usbc_data->irq_vdm4);
-	disable_irq(usbc_data->irq_vdm5);
-	disable_irq(usbc_data->irq_vdm6);
-	disable_irq(usbc_data->irq_vir0);
-	disable_irq(usbc_data->pd_data->irq_pdmsg);
-	disable_irq(usbc_data->pd_data->irq_psrdy);
-	disable_irq(usbc_data->pd_data->irq_datarole);
-	disable_irq(usbc_data->pd_data->irq_ssacc);
-	disable_irq(usbc_data->pd_data->irq_fct_id);
-	disable_irq(usbc_data->cc_data->irq_vconncop);
-	disable_irq(usbc_data->cc_data->irq_vsafe0v);
-	disable_irq(usbc_data->cc_data->irq_vconnsc);
-	disable_irq(usbc_data->cc_data->irq_ccpinstat);
-	disable_irq(usbc_data->cc_data->irq_ccistat);
-	disable_irq(usbc_data->cc_data->irq_ccvcnstat);
-	disable_irq(usbc_data->cc_data->irq_ccstat);
+	if (usbc_data->irq_apcmd > 0)
+		disable_irq(usbc_data->irq_apcmd);
+	if (usbc_data->irq_sysmsg > 0)
+		disable_irq(usbc_data->irq_sysmsg);
+	if (usbc_data->irq_vdm0 > 0)
+		disable_irq(usbc_data->irq_vdm0);
+	if (usbc_data->irq_vdm1 > 0)
+		disable_irq(usbc_data->irq_vdm1);
+	if (usbc_data->irq_vdm2 > 0)
+		disable_irq(usbc_data->irq_vdm2);
+	if (usbc_data->irq_vdm3 > 0)
+		disable_irq(usbc_data->irq_vdm3);
+	if (usbc_data->irq_vdm4 > 0)
+		disable_irq(usbc_data->irq_vdm4);
+	if (usbc_data->irq_vdm5 > 0)
+		disable_irq(usbc_data->irq_vdm5);
+	if (usbc_data->irq_vdm6 > 0)
+		disable_irq(usbc_data->irq_vdm6);
+	if (usbc_data->irq_vir0 > 0)
+		disable_irq(usbc_data->irq_vir0);
+	if (usbc_data->pd_data) {
+		if (usbc_data->pd_data->irq_pdmsg > 0)
+			disable_irq(usbc_data->pd_data->irq_pdmsg);
+		if (usbc_data->pd_data->irq_psrdy > 0)
+			disable_irq(usbc_data->pd_data->irq_psrdy);
+		if (usbc_data->pd_data->irq_datarole > 0)
+			disable_irq(usbc_data->pd_data->irq_datarole);
+	}
+	if (usbc_data->cc_data) {
+		if (usbc_data->cc_data->irq_vconncop > 0)
+			disable_irq(usbc_data->cc_data->irq_vconncop);
+		if (usbc_data->cc_data->irq_vsafe0v > 0)
+			disable_irq(usbc_data->cc_data->irq_vsafe0v);
+		if (usbc_data->cc_data->irq_ccpinstat > 0)
+			disable_irq(usbc_data->cc_data->irq_ccpinstat);
+		if (usbc_data->cc_data->irq_ccistat > 0)
+			disable_irq(usbc_data->cc_data->irq_ccistat);
+		if (usbc_data->cc_data->irq_ccvcnstat > 0)
+			disable_irq(usbc_data->cc_data->irq_ccvcnstat);
+		if (usbc_data->cc_data->irq_ccstat > 0)
+			disable_irq(usbc_data->cc_data->irq_ccstat);
+	}
+	max77729_muic_disable_irqs(usbc_data);
 }
 
 static void max77729_usbc_shutdown(struct platform_device *pdev)
