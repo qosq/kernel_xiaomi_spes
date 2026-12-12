@@ -358,6 +358,7 @@ struct max77729_dev {
 	int irq;
 	int irq_base;
 	int irq_gpio;
+	bool irq_requested;
 	bool wakeup;
 	bool blocking_waterevent;
 	int device_product_id;
@@ -413,6 +414,7 @@ enum max77729_types {
 
 extern int max77729_irq_init(struct max77729_dev *max77729);
 extern void max77729_irq_exit(struct max77729_dev *max77729);
+extern void max77729_irq_sync_masks(struct max77729_dev *max77729);
 
 /* MAX77729 shared i2c API function */
 extern int max77729_read_reg(struct i2c_client *i2c, u8 reg, u8 *dest);

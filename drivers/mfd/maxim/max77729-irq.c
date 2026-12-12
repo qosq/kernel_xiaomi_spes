@@ -131,14 +131,40 @@ static void max77729_irq_sync_unlock(struct irq_data *data)
 		if (mask_reg == MAX77729_REG_INVALID ||
 				IS_ERR_OR_NULL(i2c))
 			continue;
-		max77729->irq_masks_cache[i] = max77729->irq_masks_cur[i];
+		if (max77729->irq_masks_cache[i] == max77729->irq_masks_cur[i])
+			continue;
 
-		max77729_write_reg(i2c, max77729_mask_reg[i],
-				max77729->irq_masks_cur[i]);
+		if (max77729_write_reg(i2c, mask_reg,
+				max77729->irq_masks_cur[i]) >= 0)
+			max77729->irq_masks_cache[i] = max77729->irq_masks_cur[i];
 	}
 
 	mutex_unlock(&max77729->irqlock);
 }
+
+void max77729_irq_sync_masks(struct max77729_dev *max77729)
+{
+	int i;
+
+	if (!max77729)
+		return;
+
+	mutex_lock(&max77729->irqlock);
+	for (i = 0; i < MAX77729_IRQ_GROUP_NR; i++) {
+		u8 mask_reg = max77729_mask_reg[i];
+		struct i2c_client *i2c = get_i2c(max77729, i);
+
+		if (mask_reg == MAX77729_REG_INVALID ||
+		    IS_ERR_OR_NULL(i2c))
+			continue;
+
+		if (max77729_write_reg(i2c, mask_reg,
+				max77729->irq_masks_cur[i]) >= 0)
+			max77729->irq_masks_cache[i] = max77729->irq_masks_cur[i];
+	}
+	mutex_unlock(&max77729->irqlock);
+}
+EXPORT_SYMBOL_GPL(max77729_irq_sync_masks);
 
 static const inline struct max77729_irq_data *
 irq_to_max77729_irq(struct max77729_dev *max77729, int irq)
@@ -190,12 +216,10 @@ static irqreturn_t max77729_irq_thread(int irq, void *data)
 {
 	struct max77729_dev *max77729 = data;
 	u8 irq_reg[MAX77729_IRQ_GROUP_NR] = {0};
+	int irq_masks[MAX77729_IRQ_GROUP_NR];
 	u8 irq_src;
 	int i, ret;
-	u8 irq_vdm_mask = 0x0;
 	u8 dump_reg[10] = {0, };
-	/* u8 pmic_rev = max77729->pmic_rev; */
-	u8 reg_data;
 	u8 cc_status0 = 0;
 	u8 cc_status1 = 0;
 	u8 bc_status0 = 0;
@@ -203,6 +227,7 @@ static irqreturn_t max77729_irq_thread(int irq, void *data)
 	u8 vbvolt = 0;
 	u8 pre_ccstati = 0;
 	u8 ic_alt_mode = 0;
+	bool chgin_unmasked = false;
 
 	/* pr_info("%s: irq gpio pre-state(0x%02x)\n", __func__, */
 				/* gpio_get_value(max77729->irq_gpio)); */
@@ -232,6 +257,8 @@ static irqreturn_t max77729_irq_thread(int irq, void *data)
 	/* CHG_INT */
 		ret = max77729_read_reg(max77729->charger, MAX77729_CHG_REG_INT,
 				&irq_reg[CHG_INT]);
+		if (ret < 0)
+			irq_reg[CHG_INT] = 0;
 
 	   	if(max77729->enable_nested_irq){
 			irq_reg[USBC_INT] |= max77729->usbc_irq;
@@ -245,75 +272,87 @@ static irqreturn_t max77729_irq_thread(int irq, void *data)
 		 */
 		if (irq_reg[CHG_INT] &
 				max77729_irqs[MAX77729_CHG_IRQ_CHGIN_I].mask) {
-			max77729_read_reg(max77729->charger,
-				MAX77729_CHG_REG_INT_MASK, &reg_data);
-			reg_data |= (1 << 6);
-			max77729_write_reg(max77729->charger,
-				MAX77729_CHG_REG_INT_MASK, reg_data);
+			u8 chgin_mask = max77729_irqs[MAX77729_CHG_IRQ_CHGIN_I].mask;
+
+			mutex_lock(&max77729->irqlock);
+			chgin_unmasked = !(max77729->irq_masks_cur[CHG_INT] & chgin_mask);
+			max77729->irq_masks_cur[CHG_INT] |= chgin_mask;
+			if (max77729_write_reg(max77729->charger,
+					MAX77729_CHG_REG_INT_MASK,
+					max77729->irq_masks_cur[CHG_INT]) >= 0)
+				max77729->irq_masks_cache[CHG_INT] =
+					max77729->irq_masks_cur[CHG_INT];
+			mutex_unlock(&max77729->irqlock);
 		}
 	}
 
 
-	if (irq_src & MAX77729_IRQSRC_FG) {
-		/* pr_err("[%s] fuelgauge interrupt\n", __func__); */
-		/* pr_debug("[%s]IRQ_BASE(%d), NESTED_IRQ(%d)\n", */
-			/* __func__, max77729->irq_base, max77729->irq_base + MAX77729_FG_IRQ_ALERT); */
+	if (irq_src & MAX77729_IRQSRC_FG)
 		handle_nested_irq(max77729->irq_base + MAX77729_FG_IRQ_ALERT);
-		goto done;
-	}
 
 	if (irq_src & MAX77729_IRQSRC_TOP) {
 		/* SYS_INT */
         ret = max77729_read_reg(max77729->i2c, MAX77729_PMIC_REG_SYSTEM_INT,
                 &irq_reg[SYS_INT]);
-		pr_info("%s: topsys interrupt(0x%02x)\n", __func__, irq_reg[SYS_INT]);
+		if (ret < 0)
+			irq_reg[SYS_INT] = 0;
+		else
+			pr_info("%s: topsys interrupt(0x%02x)\n", __func__, irq_reg[SYS_INT]);
 	}
 
 	if ((irq_src & MAX77729_IRQSRC_USBC) && max77729->cc_booting_complete) {
 		/* USBC INT */
         ret = max77729_bulk_read(max77729->muic, MAX77729_USBC_REG_UIC_INT,
                 4, &irq_reg[USBC_INT]);
-        ret = max77729_read_reg(max77729->muic, MAX77729_USBC_REG_VDM_INT_M,
-                &irq_vdm_mask);
-        if (irq_reg[USBC_INT] & BIT_VBUSDetI) {
-            ret = max77729_read_reg(max77729->muic, REG_BC_STATUS, &bc_status0);
-            ret = max77729_read_reg(max77729->muic, REG_CC_STATUS0, &cc_status0);
-            vbvolt = (bc_status0 & BIT_VBUSDet) >> FFS(BIT_VBUSDet);
-            ccstat = (cc_status0 & BIT_CCStat) >> FFS(BIT_CCStat);
-            if (cc_No_Connection == ccstat && vbvolt == VB_LOW) {
-                pre_ccstati = irq_reg[CC_INT];
-                irq_reg[CC_INT] |= 0x1;
-                pr_info("[MAX77729] set the cc_stat int [work-around] :%x, %x\n",
-                    pre_ccstati,irq_reg[CC_INT]);
-            }
-        }
-		ret = max77729_bulk_read(max77729->muic, MAX77729_USBC_REG_USBC_STATUS1,
-				8, dump_reg);
-		pr_err("[MAX77729] irq_reg, complete [%x], %x, %x, %x, %x, %x\n", max77729->cc_booting_complete,
-			irq_reg[USBC_INT], irq_reg[CC_INT], irq_reg[PD_INT], irq_reg[VDM_INT], irq_vdm_mask);
-		pr_err("[MAX77729] dump_reg, %x, %x, %x, %x, %x, %x, %x, %x\n", dump_reg[0], dump_reg[1],
-			dump_reg[2], dump_reg[3], dump_reg[4], dump_reg[5], dump_reg[6], dump_reg[7]);
-	}
+		if (ret < 0) {
+			memset(&irq_reg[USBC_INT], 0, 4);
+		} else {
+			if (irq_reg[USBC_INT] & BIT_VBUSDetI) {
+				int bc_ret, cc_ret;
 
-	if (max77729->cc_booting_complete) {
-		max77729_read_reg(max77729->muic, REG_CC_STATUS1, &cc_status1);
-		ic_alt_mode = (cc_status1 & BIT_Altmode) >> FFS(BIT_Altmode);
-		if (!ic_alt_mode && max77729->set_altmode_en)
-			irq_reg[VIR_INT] |= (1 << 0);
-		/* pr_info("%s ic_alt_mode=%d\n", __func__, ic_alt_mode); */
-
-		if (irq_reg[PD_INT] & BIT_PDMsg) {
-			if (dump_reg[6] == Sink_PD_PSRdy_received
-					|| dump_reg[6] == SRC_CAP_RECEIVED) {
-				if (max77729->check_pdmsg)
-					max77729->check_pdmsg(max77729->usbc_data, dump_reg[6]);
+				bc_ret = max77729_read_reg(max77729->muic, REG_BC_STATUS, &bc_status0);
+				cc_ret = max77729_read_reg(max77729->muic, REG_CC_STATUS0, &cc_status0);
+				if (bc_ret == 0 && cc_ret == 0) {
+					vbvolt = (bc_status0 & BIT_VBUSDet) >> FFS(BIT_VBUSDet);
+					ccstat = (cc_status0 & BIT_CCStat) >> FFS(BIT_CCStat);
+					if (cc_No_Connection == ccstat && vbvolt == VB_LOW) {
+						pre_ccstati = irq_reg[CC_INT];
+						irq_reg[CC_INT] |= 0x1;
+						pr_info("[MAX77729] set the cc_stat int [work-around] :%x, %x\n",
+							pre_ccstati,irq_reg[CC_INT]);
+					}
+				}
 			}
+			ret = max77729_bulk_read(max77729->muic, MAX77729_USBC_REG_USBC_STATUS1,
+					8, dump_reg);
+			if (ret >= 0 && (irq_reg[PD_INT] & BIT_PDMsg)) {
+				if (dump_reg[6] == Sink_PD_PSRdy_received
+						|| dump_reg[6] == SRC_CAP_RECEIVED) {
+					if (max77729->check_pdmsg)
+						max77729->check_pdmsg(max77729->usbc_data, dump_reg[6]);
+				}
+			}
+		}
+
+		ret = max77729_read_reg(max77729->muic, REG_CC_STATUS1, &cc_status1);
+		if (ret == 0) {
+			ic_alt_mode = (cc_status1 & BIT_Altmode) >> FFS(BIT_Altmode);
+			if (!ic_alt_mode && max77729->set_altmode_en)
+				irq_reg[VIR_INT] |= (1 << 0);
 		}
 	}
 
 	/* Apply masking */
+	mutex_lock(&max77729->irqlock);
 	for (i = 0; i < MAX77729_IRQ_GROUP_NR; i++)
-		irq_reg[i] &= ~max77729->irq_masks_cur[i];
+		irq_masks[i] = max77729->irq_masks_cur[i];
+	mutex_unlock(&max77729->irqlock);
+
+	if (chgin_unmasked)
+		irq_masks[CHG_INT] &= ~max77729_irqs[MAX77729_CHG_IRQ_CHGIN_I].mask;
+
+	for (i = 0; i < MAX77729_IRQ_GROUP_NR; i++)
+		irq_reg[i] &= ~irq_masks[i];
 
 	/* Report */
 	for (i = 0; i < MAX77729_IRQ_NR; i++) {
@@ -321,7 +360,6 @@ static irqreturn_t max77729_irq_thread(int irq, void *data)
 			handle_nested_irq(max77729->irq_base + i);
 	}
 
-done:
 	if (max77729->cc_booting_complete) {
 		if (max77729->check_usbc_opcode_queue)
 			max77729->is_usbc_queue = !(max77729->check_usbc_opcode_queue());
@@ -338,7 +376,7 @@ int max77729_irq_init(struct max77729_dev *max77729)
 	u8 i2c_data;
 	int cur_irq;
 
-	if (!max77729->irq_gpio) {
+	if (!gpio_is_valid(max77729->irq_gpio)) {
 		dev_warn(max77729->dev, "No interrupt specified.\n");
 		max77729->irq_base = 0;
 		return 0;
@@ -352,17 +390,14 @@ int max77729_irq_init(struct max77729_dev *max77729)
 	mutex_init(&max77729->irqlock);
 
 	max77729->irq = gpio_to_irq(max77729->irq_gpio);
-	/* pr_info("%s:%s irq=%d, irq->gpio=%d\n", MFD_DEV_NAME, __func__, */
-			/* max77729->irq, max77729->irq_gpio); */
 
-	ret = gpio_request(max77729->irq_gpio, "if_pmic_irq");
+	ret = devm_gpio_request_one(max77729->dev, max77729->irq_gpio,
+				    GPIOF_IN, "if_pmic_irq");
 	if (ret) {
-		dev_err(max77729->dev, "%s: failed requesting gpio %d\n",
-			__func__, max77729->irq_gpio);
+		dev_err(max77729->dev, "%s: failed requesting gpio %d (%d)\n",
+			__func__, max77729->irq_gpio, ret);
 		return ret;
 	}
-	gpio_direction_input(max77729->irq_gpio);
-	gpio_free(max77729->irq_gpio);
 
 
 	//disable_irq(max77729->irq);
@@ -424,6 +459,7 @@ int max77729_irq_init(struct max77729_dev *max77729)
 			max77729->irq, ret);
 		return ret;
 	}
+	max77729->irq_requested = true;
 
 
 	/* Unmask max77729 interrupt */
@@ -431,6 +467,8 @@ int max77729_irq_init(struct max77729_dev *max77729)
 			  &i2c_data);
 	if (ret) {
 		pr_err("%s:%s fail to read muic reg\n", MFD_DEV_NAME, __func__);
+		free_irq(max77729->irq, max77729);
+		max77729->irq_requested = false;
 		return ret;
 	}
 
@@ -450,6 +488,8 @@ int max77729_irq_init(struct max77729_dev *max77729)
 
 void max77729_irq_exit(struct max77729_dev *max77729)
 {
-	if (max77729->irq)
+	if (max77729->irq_requested) {
 		free_irq(max77729->irq, max77729);
+		max77729->irq_requested = false;
+	}
 }

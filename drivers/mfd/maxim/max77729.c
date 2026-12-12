@@ -524,6 +524,7 @@ int max77729_usbc_fw_update(struct max77729_dev *max77729,
 	u8 chgin_dtls = 0;
 	u8 wcin_dtls = 0;
 	int error = 0;
+	bool irq_disabled = false;
 
 	max77729->fw_size = fw_bin_len;
 	fw_header = (max77729_fw_header *)fw_bin;
@@ -537,8 +538,12 @@ int max77729_usbc_fw_update(struct max77729_dev *max77729,
 		pr_info("FW: matched");
 
 	max77729_read_reg(max77729->charger, MAX77729_CHG_REG_CNFG_00, &chg_cnfg_00);
+	/* Disable IRQ once before the update sequence if already requested. */
+	if (max77729->irq_requested) {
+		disable_irq(max77729->irq);
+		irq_disabled = true;
+	}
 retry:
-	disable_irq(max77729->irq);
 	max77729_write_reg(max77729->muic, REG_PD_INT_M, 0xFF);
 	max77729_write_reg(max77729->muic, REG_CC_INT_M, 0xFF);
 	max77729_write_reg(max77729->muic, REG_UIC_INT_M, 0xFF);
@@ -764,7 +769,8 @@ out:
 		pr_info("%s: -set Switching Frequency 1.5MHz\n", __func__);
 	}
 
-	enable_irq(max77729->irq);
+	if (irq_disabled)
+		enable_irq(max77729->irq);
 	return error;
 }
 EXPORT_SYMBOL_GPL(max77729_usbc_fw_update);
@@ -915,7 +921,6 @@ static int max77729_i2c_probe(struct i2c_client *i2c,
 		/* return ret; */
 	}
 	}
-	disable_irq(max77729->irq);
 	ret = max77729_irq_init(max77729);
 
 	if (ret < 0)
@@ -931,6 +936,7 @@ static int max77729_i2c_probe(struct i2c_client *i2c,
 	return ret;
 
 err_mfd:
+	max77729_irq_exit(max77729);
 	mfd_remove_devices(max77729->dev);
 err_irq_init:
 	i2c_unregister_device(max77729->muic);

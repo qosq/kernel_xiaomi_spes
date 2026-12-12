@@ -568,26 +568,40 @@ void max77729_rerun_chgdet(struct max77729_usbc_platform_data *usbpd_data)
 	write_data.read_length = 2;
 	max77729_usbc_opcode_write(usbpd_data, &write_data);
 }
+static void max77729_prepare_new_srccap(usbc_cmd_data *write_data, int idx)
+{
+	init_usbc_cmd_data(write_data);
+	write_data->opcode = OPCODE_SET_SRCCAP;
+	write_data->write_data[0] = 1;
+	if (idx) {
+		write_data->write_data[1] = 0xC8;
+		write_data->write_data[2] = 0xD0;
+		write_data->write_data[3] = 0x02;
+		write_data->write_data[4] = 0x36;
+	} else {
+		write_data->write_data[1] = 0x96;
+		write_data->write_data[2] = 0x90;
+		write_data->write_data[3] = 0x01;
+		write_data->write_data[4] = 0x28;
+	}
+
+	write_data->write_length = 0x6;
+	write_data->read_length = 2;
+}
+
+static void max77729_send_new_srccap_locked(struct max77729_usbc_platform_data *usbpd_data, int idx)
+{
+	usbc_cmd_data write_data;
+
+	max77729_prepare_new_srccap(&write_data, idx);
+	max77729_usbc_opcode_push(usbpd_data, &write_data);
+}
+
 void max77729_send_new_srccap(struct max77729_usbc_platform_data *usbpd_data, int idx)
 {
 	usbc_cmd_data write_data;
-	init_usbc_cmd_data(&write_data);
-	write_data.opcode = OPCODE_SET_SRCCAP;
-	write_data.write_data[0] = 1;
-	if (idx) {
-		write_data.write_data[1] = 0xC8;
-		write_data.write_data[2] = 0xD0;
-		write_data.write_data[3] = 0x02;
-		write_data.write_data[4] = 0x36;
-	} else {
-		write_data.write_data[1] = 0x96;
-		write_data.write_data[2] = 0x90;
-		write_data.write_data[3] = 0x01;
-		write_data.write_data[4] = 0x28;
-	}
 
-	write_data.write_length = 0x6;
-	write_data.read_length = 2;
+	max77729_prepare_new_srccap(&write_data, idx);
 	max77729_usbc_opcode_write(usbpd_data, &write_data);
 }
 
@@ -1001,10 +1015,7 @@ static int max77729_firmware_update_sysfs(struct max77729_usbc_platform_data *us
 	max77729_write_reg(usbpd_data->muic, REG_UIC_INT_M, 0xFF);
 	max77729_write_reg(usbpd_data->muic, REG_VDM_INT_M, 0xFF);
 	ret = max77729_firmware_update_sys(usbpd_data, fw_dir);
-	max77729_write_reg(usbpd_data->muic, REG_UIC_INT_M, REG_UIC_INT_M_INIT);
-	max77729_write_reg(usbpd_data->muic, REG_CC_INT_M, REG_CC_INT_M_INIT);
-	max77729_write_reg(usbpd_data->muic, REG_PD_INT_M, REG_PD_INT_M_INIT);
-	max77729_write_reg(usbpd_data->muic, REG_VDM_INT_M, REG_VDM_INT_M_INIT);
+	max77729_irq_sync_masks(usbpd_data->max77729);
 	max77729_set_enable_alternate_mode(ALTERNATE_MODE_START);
 	max77729_usbc_umask_irq(usbpd_data);
 	if (ret)
@@ -2116,7 +2127,7 @@ static void max77729_irq_execute(struct max77729_usbc_platform_data *usbc_data,
 		break;
 	case OPCODE_SET_SRCCAP:
 		if (data[1] == 0xff && usbc_data->source_Ready){
-			max77729_send_new_srccap(usbc_data, 0);
+			max77729_send_new_srccap_locked(usbc_data, 0);
 		}
 		break;
 	case 0x65:
@@ -2315,51 +2326,32 @@ void max77729_usbc_clear_queue(struct max77729_usbc_platform_data *usbc_data)
 
 static void max77729_usbc_cmd_run(struct max77729_usbc_platform_data *usbc_data)
 {
-	usbc_cmd_queue_t *cmd_queue = NULL;
-	usbc_cmd_node *run_node;
+	usbc_cmd_queue_t *cmd_queue = &(usbc_data->usbc_cmd_queue);
 	usbc_cmd_data cmd_data;
 	int ret = 0;
 
-	cmd_queue = &(usbc_data->usbc_cmd_queue);
+	while (!is_empty_usbc_cmd_queue(cmd_queue)) {
+		init_usbc_cmd_data(&cmd_data);
+		dequeue_usbc_cmd(cmd_queue, &cmd_data);
 
-
-	run_node = kzalloc(sizeof(usbc_cmd_node), GFP_KERNEL);
-	if (!run_node) {
-		msg_maxim("failed to allocate muic command queue");
-		return;
-	}
-
-	init_usbc_cmd_node(run_node);
-
-	init_usbc_cmd_data(&cmd_data);
-
-	if (is_empty_usbc_cmd_queue(cmd_queue)) {
-		msg_maxim("Queue, Empty");
-		kfree(run_node);
-		return;
-	}
-
-	dequeue_usbc_cmd(cmd_queue, &cmd_data);
-
-	if (is_usbc_notifier_opcode(cmd_data.opcode)) {
-		max77729_notify_execute(usbc_data, &cmd_data);
-		max77729_usbc_cmd_run(usbc_data);
-	} else if (cmd_data.opcode == OPCODE_NONE) {/* Apcmdres isr */
-		msg_maxim("Apcmdres ISR !!!");
-		max77729_irq_execute(usbc_data, &cmd_data);
-		usbc_data->opcode_stamp = 0;
-		max77729_usbc_cmd_run(usbc_data);
-	} else { /* No ISR */
-		msg_maxim("No ISR");
-		copy_usbc_cmd_data(&cmd_data, &(usbc_data->last_opcode));
-		ret = max77729_i2c_opcode_write(usbc_data, cmd_data.opcode,
-				cmd_data.write_length, cmd_data.write_data);
-		if (ret < 0) {
-			msg_maxim("i2c write fail. dequeue opcode");
-			max77729_usbc_dequeue_queue(usbc_data);
+		if (is_usbc_notifier_opcode(cmd_data.opcode)) {
+			max77729_notify_execute(usbc_data, &cmd_data);
+		} else if (cmd_data.opcode == OPCODE_NONE) {/* Apcmdres isr */
+			msg_maxim("Apcmdres ISR !!!");
+			max77729_irq_execute(usbc_data, &cmd_data);
+			usbc_data->opcode_stamp = 0;
+		} else { /* No ISR */
+			msg_maxim("No ISR");
+			copy_usbc_cmd_data(&cmd_data, &(usbc_data->last_opcode));
+			ret = max77729_i2c_opcode_write(usbc_data, cmd_data.opcode,
+					cmd_data.write_length, cmd_data.write_data);
+			if (ret < 0) {
+				msg_maxim("i2c write fail. dequeue opcode");
+				max77729_usbc_dequeue_queue(usbc_data);
+			}
+			break;
 		}
 	}
-	kfree(run_node);
 }
 
 void max77729_usbc_opcode_write(struct max77729_usbc_platform_data *usbc_data,
@@ -2705,7 +2697,6 @@ static void max77729_reset_ic(struct max77729_usbc_platform_data *usbc_data)
 void max77729_usbc_check_sysmsg(struct max77729_usbc_platform_data *usbc_data, u8 sysmsg)
 {
 	usbc_cmd_queue_t *cmd_queue = &(usbc_data->usbc_cmd_queue);
-	bool is_empty_queue = is_empty_usbc_cmd_queue(cmd_queue);
 	usbc_cmd_data cmd_data;
 	usbc_cmd_data next_cmd_data;
 	u8 next_opcode = 0xFF;
@@ -2725,10 +2716,7 @@ void max77729_usbc_check_sysmsg(struct max77729_usbc_platform_data *usbc_data, u
 		usbc_data->watchdog_count++;
 		msg_maxim("SYSERROR_BOOT_WDT: %d", usbc_data->watchdog_count);
 		max77729_usbc_mask_irq(usbc_data);
-		max77729_write_reg(usbc_data->muic, REG_UIC_INT_M, REG_UIC_INT_M_INIT);
-		max77729_write_reg(usbc_data->muic, REG_CC_INT_M, REG_CC_INT_M_INIT);
-		max77729_write_reg(usbc_data->muic, REG_PD_INT_M, REG_PD_INT_M_INIT);
-		max77729_write_reg(usbc_data->muic, REG_VDM_INT_M, REG_VDM_INT_M_INIT);
+		max77729_irq_sync_masks(usbc_data->max77729);
 		/* clear UIC_INT to prevent infinite sysmsg irq*/
 		g_usbc_data->max77729->enable_nested_irq = 1;
 		max77729_read_reg(usbc_data->muic, MAX77729_USBC_REG_UIC_INT, &interrupt);
@@ -2744,10 +2732,7 @@ void max77729_usbc_check_sysmsg(struct max77729_usbc_platform_data *usbc_data, u
 		usbc_data->por_count++;
 		max77729_usbc_mask_irq(usbc_data);
 		max77729_reset_ic(usbc_data);
-		max77729_write_reg(usbc_data->muic, REG_UIC_INT_M, REG_UIC_INT_M_INIT);
-		max77729_write_reg(usbc_data->muic, REG_CC_INT_M, REG_CC_INT_M_INIT);
-		max77729_write_reg(usbc_data->muic, REG_PD_INT_M, REG_PD_INT_M_INIT);
-		max77729_write_reg(usbc_data->muic, REG_VDM_INT_M, REG_VDM_INT_M_INIT);
+		max77729_irq_sync_masks(usbc_data->max77729);
 		/* clear UIC_INT to prevent infinite sysmsg irq*/
 	        g_usbc_data->max77729->enable_nested_irq = 1;
 		max77729_read_reg(usbc_data->muic, MAX77729_USBC_REG_UIC_INT, &interrupt);
@@ -2763,14 +2748,14 @@ void max77729_usbc_check_sysmsg(struct max77729_usbc_platform_data *usbc_data, u
 	case SYSERROR_APCMD_INPROGRESS:
 		break;
 	case SYSERROR_APCMD_FAIL:
-
 		init_usbc_cmd_data(&cmd_data);
 		init_usbc_cmd_data(&next_cmd_data);
 
+		mutex_lock(&usbc_data->op_lock);
 		if (front_usbc_cmd(cmd_queue, &next_cmd_data))
 			next_opcode = next_cmd_data.response;
 
-		if (!is_empty_queue) {
+		if (!is_empty_usbc_cmd_queue(cmd_queue)) {
 			copy_usbc_cmd_data(&(usbc_data->last_opcode), &cmd_data);
 
  			if (next_opcode == OPCODE_VDM_DISCOVER_SET_VDM_REQ) {
@@ -2797,7 +2782,7 @@ void max77729_usbc_check_sysmsg(struct max77729_usbc_platform_data *usbc_data, u
 			}
 
 		}
-
+		mutex_unlock(&usbc_data->op_lock);
 		break;
 	default:
 		break;
@@ -3101,35 +3086,23 @@ int max77729_init_irq_handler(struct max77729_usbc_platform_data *usbc_data)
 
 static void max77729_usbc_umask_irq(struct max77729_usbc_platform_data *usbc_data)
 {
-	int ret = 0;
-	u8 i2c_data = 0;
-	/* Unmask max77729 interrupt */
-	ret = max77729_read_reg(usbc_data->i2c, 0x23,
-			  &i2c_data);
-	if (ret) {
-		pr_err("%s fail to read muic reg\n", __func__);
-		return;
-	}
+	int ret;
 
-	i2c_data &= ~((1 << 3));	/* Unmask muic interrupt */
-	max77729_write_reg(usbc_data->i2c, 0x23,
-			   i2c_data);
+	/* Unmask max77729 USBC interrupt */
+	ret = max77729_update_reg(usbc_data->i2c, MAX77729_PMIC_REG_INTSRC_MASK,
+				  0, MAX77729_IRQSRC_USBC);
+	if (ret < 0)
+		pr_err("fail to unmask usbc irq (%d)", ret);
 }
 static void max77729_usbc_mask_irq(struct max77729_usbc_platform_data *usbc_data)
 {
-	int ret = 0;
-	u8 i2c_data = 0;
-	/* Unmask max77729 interrupt */
-	ret = max77729_read_reg(usbc_data->i2c, 0x23,
-			  &i2c_data);
-	if (ret) {
-		pr_err("%s fail to read muic reg\n", __func__);
-		return;
-	}
+	int ret;
 
-	i2c_data |= ((1 << 3));	/* Unmask muic interrupt */
-	max77729_write_reg(usbc_data->i2c, 0x23,
-			   i2c_data);
+	/* Mask max77729 USBC interrupt */
+	ret = max77729_update_reg(usbc_data->i2c, MAX77729_PMIC_REG_INTSRC_MASK,
+				  MAX77729_IRQSRC_USBC, MAX77729_IRQSRC_USBC);
+	if (ret < 0)
+		pr_err("fail to mask usbc irq (%d)", ret);
 }
 
 #if 0 //Brandon Need to optimaze based on customer kernel if customer want to use VDM
