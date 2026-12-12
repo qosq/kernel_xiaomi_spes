@@ -95,10 +95,10 @@ void max77729_bc12_get_vadc(u8 vbadc)
 int max77729_bc12_set_charger(struct max77729_usbc_platform_data *usbc_data)
 {
 	struct max77729_muic_data *muic_data = usbc_data->muic_data;
-	union power_supply_propval value;
+	union power_supply_propval value = { 0 };
 	enum power_supply_type	real_charger_type;
 
- 	pr_err(" BIT_ChgTyp = %02Xh, BIT_PrChgTyp = %02Xh",
+ 	pr_debug(" BIT_ChgTyp = %02Xh, BIT_PrChgTyp = %02Xh",
 			muic_data->chg_type, muic_data->pr_chg_type);
 
 	switch(muic_data->chg_type){

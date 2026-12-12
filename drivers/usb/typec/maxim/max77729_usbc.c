@@ -27,6 +27,7 @@
 #include <linux/usb/typec/maxim/max77729_usbc.h>
 #include <linux/usb/typec/maxim/max77729_alternate.h>
 #include <linux/firmware.h>
+#include <asm/unaligned.h>
 
 #define DRIVER_VER		"1.0VER"
 
@@ -47,7 +48,6 @@ static const unsigned int extcon_cable[] = {
 
 struct max77729_usbc_platform_data *g_usbc_data;
 static struct class *max_adapter_class;
-int vdm_count;
 
 #ifdef MAX77729_SYS_FW_UPDATE
 #define MAXIM_DEFAULT_FW		"secure_max77729.bin"
@@ -117,19 +117,20 @@ static int max77729_send_vdm_write_message(void *data)
 }
 
 
-static int usbpd_send_vdm(void *data, unsigned char cmd, uint8_t *buf, size_t size)
+static int usbpd_send_vdm(void *data, unsigned char cmd, const uint8_t *buf, size_t size)
 {
 	struct max77729_usbc_platform_data *usbpd_data = data;
 	uint8_t SendMSG[32] = {0,};
 	int time_left;
     int obj_num;
-    int i=0;
+    size_t i=0;
 	u8 usbc_status2 = 0;
 
-	/* if (buf == NULL) { */
-		/* msg_maxim("given data is not valid !"); */
-		/* return -EINVAL; */
-	/* } */
+	if (!usbpd_data)
+		return -ENODEV;
+
+	if (size > 24 || (size > 0 && !buf))
+		return -EINVAL;
 
 	msg_maxim("adapter_svid : %x", usbpd_data->adapter_svid);
 	if ((usbpd_data->adapter_svid != USB_PD_MI_SVID)) {
@@ -183,26 +184,45 @@ static int usbpd_send_vdm(void *data, unsigned char cmd, uint8_t *buf, size_t si
 	return size;
 }
 
-static int StringToHex(char *str, unsigned char *out, unsigned int *outlen)
+static int max77729_parse_hex_payload(const char *str, u8 *out,
+		size_t out_cap, size_t *out_len)
 {
-	char *p = str;
-	char high = 0, low = 0;
-	int tmplen = strlen(p), cnt = 0;
-	tmplen = strlen(p);
-	while (cnt < (tmplen / 2)) {
-		high = ((*p > '9') && ((*p <= 'F') || (*p <= 'f'))) ? *p - 48 - 7 : *p - 48;
-		low = (*(++p) > '9' && ((*p <= 'F') || (*p <= 'f'))) ? *(p) - 48 - 7 : *(p) - 48;
-		out[cnt] = ((high & 0x0f) << 4 | (low & 0x0f));
-		p++;
-		cnt++;
+	const char *p = str;
+	size_t len, cnt = 0;
+	int hi, lo;
+
+	if (!str || !out || !out_len)
+		return -EINVAL;
+
+	if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X'))
+		p += 2;
+
+	len = strlen(p);
+	if (len == 0) {
+		*out_len = 0;
+		return 0;
 	}
-	if (tmplen % 2 != 0)
-		out[cnt] = ((*p > '9') && ((*p <= 'F') || (*p <= 'f'))) ? *p - 48 - 7 : *p - 48;
 
-	if (outlen != NULL)
-		*outlen = tmplen / 2 + tmplen % 2;
+	if ((len + 1) / 2 > out_cap)
+		return -EINVAL;
 
-	return tmplen / 2 + tmplen % 2;
+	while (p[0] && p[1]) {
+		hi = hex_to_bin(p[0]);
+		lo = hex_to_bin(p[1]);
+		if (hi < 0 || lo < 0)
+			return -EINVAL;
+		out[cnt++] = (hi << 4) | lo;
+		p += 2;
+	}
+	if (p[0]) {
+		lo = hex_to_bin(p[0]);
+		if (lo < 0)
+			return -EINVAL;
+		out[cnt++] = lo;
+	}
+
+	*out_len = cnt;
+	return 0;
 }
 
 #define BSWAP_32(x) \
@@ -211,7 +231,7 @@ static int StringToHex(char *str, unsigned char *out, unsigned int *outlen)
 			(((u32)(x) & 0x0000ff00) << 8) | \
 			(((u32)(x) & 0x000000ff) << 24))
 
-static void usbpd_sha256_bitswap32(unsigned int *array, int len)
+static void usbpd_sha256_bitswap32(u32 *array, int len)
 {
 	int i;
 
@@ -220,94 +240,93 @@ static void usbpd_sha256_bitswap32(unsigned int *array, int len)
 	}
 }
 
-void charTointMax(char *str, int input_len, unsigned int *out, unsigned int *outlen)
+static void charTointMax(const u8 *str, size_t input_len, u32 *out,
+		size_t out_cap, unsigned int *outlen)
 {
-	int i;
+	size_t i, words;
 
-	if (outlen != NULL)
+	if (outlen)
 		*outlen = 0;
-	for (i = 0; i < (input_len / 4 + 1); i++) {
-		out[i] = ((str[i*4 + 3] * 0x1000000) |
-				(str[i*4 + 2] * 0x10000) |
-				(str[i*4 + 1] * 0x100) |
-				str[i*4]);
-		*outlen = *outlen + 1;
+
+	if (!str || !out || !out_cap || !input_len)
+		return;
+
+	words = min_t(size_t, DIV_ROUND_UP(input_len, 4), out_cap);
+	for (i = 0; i < words; i++) {
+		size_t base = i * 4;
+		u32 val = 0;
+
+		if (base < input_len)
+			val |= (u32)str[base];
+		if (base + 1 < input_len)
+			val |= (u32)str[base + 1] << 8;
+		if (base + 2 < input_len)
+			val |= (u32)str[base + 2] << 16;
+		if (base + 3 < input_len)
+			val |= (u32)str[base + 3] << 24;
+		out[i] = val;
 	}
 
-	msg_maxim("%s: outlen = %d\n", __func__, *outlen);
-	/*for (i = 0; i < *outlen; i++)
-		msg_maxim("%s: out[%d] = %08x\n", __func__, i, out[i]);*/
+	if (outlen)
+		*outlen = words;
+
+	msg_maxim("%s: outlen = %zu\n", __func__, words);
 	msg_maxim("%s: char to int done.\n", __func__);
 }
 
-static int usbpd_request_vdm_cmd(enum uvdm_state cmd, unsigned char *data)
+static int usbpd_request_vdm_cmd(enum uvdm_state cmd, const u8 *data, size_t data_len)
 {
 	int rc = 0;
 	struct max77729_usbc_platform_data *usbpd_data = g_usbc_data;
-	uint8_t vdm_data[32];
-	unsigned int *int_data;
-	unsigned int outlen;
+	u8 vdm_data[32] = { 0 };
+	u32 int_data[10] = { 0 };
+	unsigned int outlen = 0;
+	u8 single_byte;
 	int i;
 
-	if (in_interrupt()) {
-		int_data = kmalloc(40, GFP_ATOMIC);
-		msg_maxim("%s: kmalloc atomic ok.\n", __func__);
-	} else {
-		int_data = kmalloc(40, GFP_KERNEL);
-		msg_maxim("%s: kmalloc kernel ok.\n", __func__);
-	}
-	memset(int_data, 0, 40);
+	if (!usbpd_data)
+		return -ENODEV;
 
-	charTointMax(data, vdm_count, int_data, &outlen);
+	mutex_lock(&usbpd_data->vdm_lock);
+
+	charTointMax(data, data_len, int_data, ARRAY_SIZE(int_data), &outlen);
 
 	switch (cmd) {
 	case USBPD_UVDM_CHARGER_VERSION:
 	case USBPD_UVDM_CHARGER_TEMP:
 	case USBPD_UVDM_CHARGER_VOLTAGE:
-		rc = usbpd_send_vdm(usbpd_data, cmd, data, 0);
-		if (rc < 0) {
-    		msg_maxim("failed to send %d\n", cmd);
-			return rc;
-		}
+		rc = usbpd_send_vdm(usbpd_data, cmd, NULL, 0);
+		if (rc < 0)
+			msg_maxim("failed to send %d\n", cmd);
 		break;
 	case USBPD_UVDM_VERIFIED:
 	case USBPD_UVDM_REMOVE_COMPENSATION:
-		rc = usbpd_send_vdm(usbpd_data, cmd ,data, 1);
-		if (rc < 0) {
-    		msg_maxim("failed to send %d\n", cmd);
-			return rc;
-		}
+		single_byte = (data && data_len >= 1) ? data[0] : 0;
+		rc = usbpd_send_vdm(usbpd_data, cmd, &single_byte, 1);
+		if (rc < 0)
+			msg_maxim("failed to send %d\n", cmd);
 		break;
 	case USBPD_UVDM_SESSION_SEED:
 	case USBPD_UVDM_AUTHENTICATION:
-// it need to add or not based on the taget plaform(Xiaomi)
 		usbpd_sha256_bitswap32(int_data, 4);
-		/*for (i = 0; i < 4; i++) {
-			msg_maxim("%08x\n", int_data[i]);
-		}*/
 
 		for (i = 0; i < 4; i++) {
 			vdm_data[i * 4 + 0] = (int_data[i] & 0xFF) >> 0;
 			vdm_data[i * 4 + 1] = (int_data[i] & 0xFF00) >> 8;
-			vdm_data[i * 4 + 2] = (int_data[i] & 0XFF0000) >> 16;
-			vdm_data[i * 4 + 3] = (int_data[i] & 0XFF000000) >> 24;
+			vdm_data[i * 4 + 2] = (int_data[i] & 0xFF0000) >> 16;
+			vdm_data[i * 4 + 3] = (int_data[i] & 0xFF000000) >> 24;
 		}
-
-		/*for (i = 0; i < 16; i++) {
-			msg_maxim("i:%d  %02x\n", i, vdm_data[i]);
-		}*/
 
 		rc = usbpd_send_vdm(usbpd_data, cmd, vdm_data, 16);
-		if (rc < 0) {
-    		msg_maxim("failed to send %d\n", cmd);
-			return rc;
-		}
+		if (rc < 0)
+			msg_maxim("failed to send %d\n", cmd);
 		break;
 	default:
-    	msg_maxim("cmd:%d is not support\n", cmd);
+		msg_maxim("cmd:%d is not support\n", cmd);
 		break;
 	}
 
+	mutex_unlock(&usbpd_data->vdm_lock);
 	return rc;
 }
 
@@ -317,7 +336,10 @@ void usbpd_mi_vdm_received_cb(struct max77729_usbc_platform_data *usbpd_data,
  	uint8_t ReadMSG[32] = {0,};
 	int cmd;
 
-	memcpy(ReadMSG, opcode_data, OPCODE_DATA_LENGTH);
+	if (!usbpd_data || !opcode_data || len <= 0)
+		return;
+
+	memcpy(ReadMSG, opcode_data, min_t(size_t, len, sizeof(ReadMSG)));
 	cmd = UVDM_HDR_CMD(ReadMSG[2]);
 
     /*for(i=0; i<10;i++){
@@ -642,12 +664,16 @@ static void max77729_request_response(struct max77729_usbc_platform_data *usbc_d
 void max77729_extend_msg_process(struct max77729_usbc_platform_data *usbc_data, unsigned char *data,
 		unsigned char len)
 {
-	unsigned short vid=0x0;
-	unsigned short pid=0x0;
-	unsigned short xid=0x0;
-	vid = *(unsigned short *)(data + 2);
-	pid = *(unsigned short *)(data + 4);
-	xid = *(unsigned int *)(data + 6);
+	u16 vid=0x0;
+	u16 pid=0x0;
+	u32 xid=0x0;
+
+	if (!usbc_data || !data || len < 10)
+		return;
+
+	vid = get_unaligned_le16(data + 2);
+	pid = get_unaligned_le16(data + 4);
+	xid = get_unaligned_le32(data + 6);
 	if (vid == 0x2717) {
 		usbc_data->adapter_svid	= vid;
 		usbc_data->adapter_id	= pid;
@@ -756,6 +782,9 @@ void blocking_auto_vbus_control(int enable)
 {
 	int current_pr = 0;
 
+	if (!g_usbc_data || !g_usbc_data->cc_data)
+		return;
+
 	msg_maxim("disable : %d", enable);
 
 	if (enable) {
@@ -788,6 +817,9 @@ EXPORT_SYMBOL(blocking_auto_vbus_control);
 static void vbus_control_hard_reset(struct work_struct *work)
 {
 	struct max77729_usbc_platform_data *usbpd_data = g_usbc_data;
+
+	if (!usbpd_data || !usbpd_data->cc_data)
+		return;
 
 	msg_maxim("current_pr=%d", usbpd_data->cc_data->current_pr);
 
@@ -980,7 +1012,6 @@ int max77729_get_pd_support(struct max77729_usbc_platform_data *usbc_data)
 static int max77729_firmware_update_sys(struct max77729_usbc_platform_data *data, int fw_dir)
 {
 	struct max77729_usbc_platform_data *usbc_data = data;
-	max77729_fw_header *fw_header;
 	const struct firmware *fw_entry;
 	int fw_size, ret = 0;
 
@@ -996,9 +1027,7 @@ static int max77729_firmware_update_sys(struct max77729_usbc_platform_data *data
 	}
 
 	fw_size = (int)fw_entry->size;
-	fw_header = (max77729_fw_header *)fw_entry->data;
-	ret = max77729_usbc_fw_update(usbc_data->max77729, MAXIM_SPU_FW,
-				fw_size, 1);
+	ret = max77729_usbc_fw_update(usbc_data->max77729, fw_entry->data, fw_size, 1);
 	release_firmware(fw_entry);
 	return ret;
 }
@@ -1097,19 +1126,8 @@ static int pd_set_pd_verify_process(struct device *dev, int verify_in_process)
 	//union power_supply_propval val = {0,};
 	//struct power_supply *usb_psy = NULL;
 
-	dev_err(dev, "[%s] pd verify in process:%d\n",
+	pr_debug("[%s] pd verify in process:%d\n",
 		__func__, verify_in_process);
-/*
-	usb_psy = power_supply_get_by_name("usb");
-
-	if (usb_psy) {
-		val.intval = verify_in_process;
-		ret = power_supply_set_property(usb_psy,
-			POWER_SUPPLY_PROP_PD_VERIFY_IN_PROCESS, &val);
-	} else {
-		adapter_err("[%s] usb psy not found!\n", __func__);
-	}
-*/
 	return ret;
 }
 
@@ -1117,11 +1135,17 @@ static ssize_t max77729_fw_update(struct device *dev,
 	struct device_attribute *attr, const char *buf, size_t size)
 {
 	unsigned int start_fw_update = 0;
-	unsigned char *test_buf;
+	u8 test_buf[16] = { 0 };
+	int ret;
 
-	if (kstrtou32(buf, 0, &start_fw_update)) {
+	if (!g_usbc_data)
+		return -ENODEV;
+
+	ret = kstrtou32(buf, 0, &start_fw_update);
+	if (ret) {
 		dev_err(dev,
 			"%s: Failed converting from str to u32.", __func__);
+		return ret;
 	}
 
 	msg_maxim("start_fw_update %d", start_fw_update);
@@ -1136,76 +1160,15 @@ static ssize_t max77729_fw_update(struct device *dev,
 /*maxim test xiaomi adaptor case as below*/
 
     case 18:
-/*
-# Send Ustruct VDM 0x27170101
-host.I2CWr(0x4a, 0x21, 0x48)
-host.I2CWr(0x4a, 0x22, 0x09)
-host.I2CWr(0x4a, 0x23, 0x01)
-host.I2CWr(0x4a, 0x24, 0x01)
-host.I2CWr(0x4a, 0x25, 0x17)
-host.I2CWr(0x4a, 0x26, 0x27)
-host.I2CWr(0x4a, 0x41, 0x00)
-*/
-        usbpd_request_vdm_cmd(USBPD_UVDM_CHARGER_VERSION,test_buf);
+        usbpd_request_vdm_cmd(USBPD_UVDM_CHARGER_VERSION, test_buf, 0);
         break;
     case 19:
-/*
-# Send Ustruct VDM 0x27170102
-host.I2CWr(0x4a, 0x21, 0x48)
-host.I2CWr(0x4a, 0x22, 0x09)
-host.I2CWr(0x4a, 0x23, 0x02)
-host.I2CWr(0x4a, 0x24, 0x01)
-host.I2CWr(0x4a, 0x25, 0x17)
-host.I2CWr(0x4a, 0x26, 0x27)
-host.I2CWr(0x4a, 0x41, 0x00)
-*/
-        usbpd_request_vdm_cmd(USBPD_UVDM_CHARGER_VOLTAGE,test_buf);
+        usbpd_request_vdm_cmd(USBPD_UVDM_CHARGER_VOLTAGE, test_buf, 0);
         break;
     case 20:
-/*
-# Send Ustruct VDM 0x27170103
-host.I2CWr(0x4a, 0x21, 0x48)
-host.I2CWr(0x4a, 0x22, 0x09)
-host.I2CWr(0x4a, 0x23, 0x03)
-host.I2CWr(0x4a, 0x24, 0x01)
-host.I2CWr(0x4a, 0x25, 0x17)
-host.I2CWr(0x4a, 0x26, 0x27)
-host.I2CWr(0x4a, 0x41, 0x00)
-*/
-        usbpd_request_vdm_cmd(USBPD_UVDM_CHARGER_TEMP,test_buf);
+        usbpd_request_vdm_cmd(USBPD_UVDM_CHARGER_TEMP, test_buf, 0);
         break;
     case 21:
-/*
-# Send Ustruct VDM 0x27170104 0XA601934C 0x1403BFD9 0x55EBD77F 0x509BA17F
-    host.I2CWr(0x4a, 0x21, 0x48)
-    host.I2CWr(0x4a, 0x22, 0x0D)
-#0x27170104
-    host.I2CWr(0x4a, 0x23, 0x04)
-    host.I2CWr(0x4a, 0x24, 0x01)
-    host.I2CWr(0x4a, 0x25, 0x17)
-    host.I2CWr(0x4a, 0x26, 0x27)
-#0XA601934C
-    host.I2CWr(0x4a, 0x27, 0x4C)
-    host.I2CWr(0x4a, 0x28, 0x93)
-    host.I2CWr(0x4a, 0x29, 0x01)
-    host.I2CWr(0x4a, 0x2A, 0xA6)
-#0x1403BFD9
-    host.I2CWr(0x4a, 0x2B, 0xD9)
-    host.I2CWr(0x4a, 0x2C, 0xBF)
-    host.I2CWr(0x4a, 0x2D, 0x03)
-    host.I2CWr(0x4a, 0x2E, 0x14)
-#0x55EBD77F
-    host.I2CWr(0x4a, 0x2F, 0x7F)
-    host.I2CWr(0x4a, 0x30, 0xD7)
-    host.I2CWr(0x4a, 0x31, 0xED)
-    host.I2CWr(0x4a, 0x32, 0x55)
-#0x509BA17F
-    host.I2CWr(0x4a, 0x33, 0x7F)
-    host.I2CWr(0x4a, 0x34, 0xA1)
-    host.I2CWr(0x4a, 0x35, 0x9B)
-    host.I2CWr(0x4a, 0x36, 0x50)
-    host.I2CWr(0x4a, 0x41, 0x00)
-*/
         test_buf[0] = 0x4C;
         test_buf[1] = 0x93;
         test_buf[2] = 0x01;
@@ -1225,41 +1188,9 @@ host.I2CWr(0x4a, 0x41, 0x00)
         test_buf[13] = 0xA1;
         test_buf[14] = 0x9B;
         test_buf[15] = 0x50;
-        usbpd_request_vdm_cmd(USBPD_UVDM_SESSION_SEED,test_buf);
+        usbpd_request_vdm_cmd(USBPD_UVDM_SESSION_SEED, test_buf, 16);
         break;
     case 22:
-/*
-# Send Ustruct VDM 0x27170105 0XBF9B01F9 0x8F353B1F 0x30737687 0x578B2E7B
-host.I2CWr(0x4a, 0x21, 0x48)
-host.I2CWr(0x4a, 0x22, 0x0D)
-#0x27170105
-host.I2CWr(0x4a, 0x23, 0x05)
-host.I2CWr(0x4a, 0x24, 0x01)
-host.I2CWr(0x4a, 0x25, 0x17)
-host.I2CWr(0x4a, 0x26, 0x27)
-#0XBF9B01F9
-host.I2CWr(0x4a, 0x27, 0xF9)
-host.I2CWr(0x4a, 0x28, 0x01)
-host.I2CWr(0x4a, 0x29, 0x9B)
-host.I2CWr(0x4a, 0x2A, 0xBF)
-#0x8F353B1F
-host.I2CWr(0x4a, 0x2B, 0x1F)
-host.I2CWr(0x4a, 0x2C, 0x3B)
-host.I2CWr(0x4a, 0x2D, 0x35)
-host.I2CWr(0x4a, 0x2E, 0x8F)
-#0x30737687
-host.I2CWr(0x4a, 0x2F, 0x87)
-host.I2CWr(0x4a, 0x30, 0x76)
-host.I2CWr(0x4a, 0x31, 0x73)
-host.I2CWr(0x4a, 0x32, 0x30)
-#0x578B2E7B
-host.I2CWr(0x4a, 0x33, 0x7B)
-host.I2CWr(0x4a, 0x34, 0x2E)
-host.I2CWr(0x4a, 0x35, 0x8B)
-host.I2CWr(0x4a, 0x36, 0x57)
-host.I2CWr(0x4a, 0x41, 0x00)
-
-*/
         test_buf[0] = 0x1F;
         test_buf[1] = 0x3B;
         test_buf[2] = 0x35;
@@ -1279,83 +1210,63 @@ host.I2CWr(0x4a, 0x41, 0x00)
         test_buf[13] = 0x2E;
         test_buf[14] = 0x8B;
         test_buf[15] = 0x57;
-        usbpd_request_vdm_cmd(USBPD_UVDM_AUTHENTICATION,test_buf);
+        usbpd_request_vdm_cmd(USBPD_UVDM_AUTHENTICATION, test_buf, 16);
         break;
     case 23:
-/*
-# Send Ustruct VDM 0x27170106
-host.I2CWr(0x4a, 0x21, 0x48)
-host.I2CWr(0x4a, 0x22, 0x0A)
-host.I2CWr(0x4a, 0x23, 0x06)
-host.I2CWr(0x4a, 0x24, 0x01)
-host.I2CWr(0x4a, 0x25, 0x17)
-host.I2CWr(0x4a, 0x26, 0x27)
-#0X00000001
-host.I2CWr(0x4a, 0x27, 0x01)
-host.I2CWr(0x4a, 0x28, 0x00)
-host.I2CWr(0x4a, 0x29, 0x00)
-host.I2CWr(0x4a, 0x2A, 0x00)
-host.I2CWr(0x4a, 0x41, 0x00)
-*/
         test_buf[0] = 0x01;
         test_buf[1] = 0x00;
         test_buf[2] = 0x00;
         test_buf[3] = 0x00;
-        usbpd_request_vdm_cmd(USBPD_UVDM_VERIFIED,test_buf);
+        usbpd_request_vdm_cmd(USBPD_UVDM_VERIFIED, test_buf, 4);
         break;
     case 24:
-/*
-# Send GET_Source_Cap
-host.I2CWr(0x4a, 0x21, 0x31)
-host.I2CWr(0x4a, 0x22, 0x00)
-host.I2CWr(0x4a, 0x41, 0x00)
-*/
         max77729_get_srccap_message(g_usbc_data);
         break;
    case 25:
-  //enable the PPS.
-        //max77729_set_enable_pps(1,5000,1000);
         break;
    case 26:
-        //max77729_select_pps(5,9000,1000);
         break;
    case 27:
         max77729_pd_get_svid(g_usbc_data);
 	}
 	return size;
 }
-static DEVICE_ATTR(fw_update, S_IRUGO | S_IWUSR | S_IWGRP,
+static DEVICE_ATTR(fw_update, 0200,
 		NULL, max77729_fw_update);
 
 static ssize_t request_vdm_cmd_store(struct device *dev,
 		struct device_attribute *attr, const char *buf, size_t size)
 {
-	int cmd, ret;
-	unsigned char buffer[64];
-	unsigned char *data;
-	int count;
+	struct max77729_usbc_platform_data *usbpd_data = g_usbc_data;
+	int cmd = 0, ret;
+	char buffer[64] = { 0 };
+	u8 data[40] = { 0 };
+	size_t count = 0;
 
-	if (in_interrupt()) {
-		data = kmalloc(40, GFP_ATOMIC);
-		msg_maxim("%s: kmalloc atomic ok.\n", __func__);
-	} else {
-		data = kmalloc(40, GFP_KERNEL);
-		msg_maxim("%s: kmalloc kernel ok.\n", __func__);
-	}
-	memset(data, 0, 40);
+	if (!usbpd_data)
+		return -ENODEV;
 
-	ret = sscanf(buf, "%d,%s\n", &cmd, buffer);
+	ret = sscanf(buf, "%d,%63s", &cmd, buffer);
+	if (ret < 1)
+		return -EINVAL;
+
 	msg_maxim("%s:cmd:%d, buffer:%s\n", __func__, cmd, buffer);
 
-	StringToHex(buffer, data, &count);
-	msg_maxim("%s:count = %d\n", __func__, count);
+	if (ret == 2 &&
+	    strcasecmp(buffer, "null") != 0 &&
+	    strcasecmp(buffer, "none") != 0 &&
+	    strcasecmp(buffer, "no") != 0 &&
+	    strcmp(buffer, "-") != 0) {
+		ret = max77729_parse_hex_payload(buffer, data, sizeof(data), &count);
+		if (ret < 0)
+			return ret;
+	}
 
-	/*for (i = 0; i < count; i++)
-		msg_maxim("%02x", data[i]);*/
+	msg_maxim("%s:count = %zu\n", __func__, count);
 
-	vdm_count = count;
-	usbpd_request_vdm_cmd(cmd, (unsigned char *)data);
-	kfree(data);
+	ret = usbpd_request_vdm_cmd(cmd, data, count);
+	if (ret < 0)
+		return ret;
 
 	return size;
 }
@@ -1367,7 +1278,10 @@ static ssize_t request_vdm_cmd_show(struct device *dev,
 	int i;
 	char data[16], str_buf[128] = {0};
 
-	dev_err(dev, "request_vdm_cmd_show: uvdm_state: %d\n", usbpd_data->uvdm_state);
+	if (!usbpd_data)
+		return -ENODEV;
+
+	pr_debug("request_vdm_cmd_show: uvdm_state: %d\n", usbpd_data->uvdm_state);
 	switch (usbpd_data->uvdm_state) {
 	case USBPD_UVDM_CHARGER_VERSION:
 		return snprintf(buf, PAGE_SIZE, "%d,%x", usbpd_data->uvdm_state, usbpd_data->vdm_data.ta_version);
@@ -1413,13 +1327,16 @@ static ssize_t current_state_show(struct device *dev,
 {
 	struct max77729_usbc_platform_data *usbpd_data = g_usbc_data;
 
-	dev_err(dev, "%s: current_state is %d\n", __func__, usbpd_data->pd_state);
+	if (!usbpd_data)
+		return -ENODEV;
+
+	pr_debug("%s: current_state is %d\n", __func__, usbpd_data->pd_state);
 
 	if (usbpd_data->sink_Ready) {
-		dev_err(dev, "%s: %s\n", __func__, "SNK_Ready");
+		pr_debug("%s: %s\n", __func__, "SNK_Ready");
 		return snprintf(buf, PAGE_SIZE, "%s\n", "SNK_Ready");
 	} else if (usbpd_data->source_Ready) {
-		dev_err(dev, "%s: %s\n", __func__, "SRC_Ready");
+		pr_debug("%s: %s\n", __func__, "SRC_Ready");
 		return snprintf(buf, PAGE_SIZE, "%s\n", "SRC_Ready");
 	}
 
@@ -1432,8 +1349,11 @@ static ssize_t adapter_id_show(struct device *dev,
 {
 	struct max77729_usbc_platform_data *usbpd_data = g_usbc_data;
 
+	if (!usbpd_data)
+		return -ENODEV;
+
 	max77729_pd_get_svid(usbpd_data);
-	dev_err(dev, "%s: adapter_id is %08x\n", __func__, usbpd_data->adapter_id);
+	pr_debug("%s: adapter_id is %08x\n", __func__, usbpd_data->adapter_id);
 
 	return snprintf(buf, PAGE_SIZE, "%08x\n", usbpd_data->adapter_id);
 }
@@ -1444,8 +1364,11 @@ static ssize_t adapter_svid_show(struct device *dev,
 {
 	struct max77729_usbc_platform_data *usbpd_data = g_usbc_data;
 
+	if (!usbpd_data)
+		return -ENODEV;
+
 	max77729_pd_get_svid(usbpd_data);
-	dev_err(dev, "%s: adapter_svid is %04x\n", __func__, usbpd_data->adapter_svid);
+	pr_debug("%s: adapter_svid is %04x\n", __func__, usbpd_data->adapter_svid);
 
 	return snprintf(buf, PAGE_SIZE, "%04x\n", usbpd_data->adapter_svid);
 }
@@ -1457,13 +1380,16 @@ static ssize_t verify_process_store(struct device *dev,
 	struct max77729_usbc_platform_data *usbpd_data = g_usbc_data;
 	int val;
 
+	if (!usbpd_data)
+		return -ENODEV;
+
 	if (sscanf(buf, "%d\n", &val) != 1) {
 		usbpd_data->verify_process = 0;
 		return -EINVAL;
 	}
 
 	usbpd_data->verify_process = !!val;
-	dev_err(dev, "%s: batterysecret verify process :%d\n",
+	pr_debug("%s: batterysecret verify process :%d\n",
 		__func__, usbpd_data->verify_process);
 
 	pd_set_pd_verify_process(dev, usbpd_data->verify_process);
@@ -1476,6 +1402,9 @@ static ssize_t verify_process_show(struct device *dev,
 {
 	struct max77729_usbc_platform_data *usbpd_data = g_usbc_data;
 
+	if (!usbpd_data)
+		return -ENODEV;
+
 	return snprintf(buf, PAGE_SIZE, "%d\n", usbpd_data->verify_process);
 }
 static DEVICE_ATTR_RW(verify_process);
@@ -1486,12 +1415,15 @@ static ssize_t usbpd_verifed_store(struct device *dev,
 	struct max77729_usbc_platform_data *usbpd_data = g_usbc_data;
 	int val = 0;
 
+	if (!usbpd_data)
+		return -ENODEV;
+
 	if (sscanf(buf, "%d\n", &val) != 1) {
 		usbpd_data->verifed = 0;
 		return -EINVAL;
 	}
 
-	dev_err(dev, "%s: batteryd set usbpd verifyed :%d\n", __func__, val);
+	pr_debug("%s: batteryd set usbpd verifyed :%d\n", __func__, val);
 	usbpd_data->verifed = !!val;
 
 	if (usbpd_data->verifed)
@@ -1883,6 +1815,7 @@ int max77729_i2c_opcode_write(struct max77729_usbc_platform_data *usbc_data,
 		u8 opcode, u8 length, u8 *values)
 {
 	u8 write_values[OPCODE_MAX_LENGTH] = { 0, };
+	int total_len = length + OPCODE_SIZE;
 	int ret = 0;
 
 	if (length > OPCODE_DATA_LENGTH)
@@ -1894,16 +1827,24 @@ int max77729_i2c_opcode_write(struct max77729_usbc_platform_data *usbc_data,
 
 
 	msg_maxim("opcode 0x%x, write_length %d",
-			opcode, length + OPCODE_SIZE);
-	print_hex_dump(KERN_ERR, "max77729: opcode_write: ",
+			opcode, total_len);
+	print_hex_dump_debug("max77729: opcode_write: ",
 			DUMP_PREFIX_OFFSET, 16, 1, write_values,
-			length + OPCODE_SIZE, false);
-	/* Write opcode and data */
-	ret = max77729_bulk_write(usbc_data->muic, OPCODE_WRITE,
-			length + OPCODE_SIZE, write_values);
-	/* Write end of data by 0x00 */
-	if (length < OPCODE_DATA_LENGTH)
-		max77729_write_reg(usbc_data->muic, OPCODE_WRITE_END, 0x00);
+			total_len, false);
+	/* Write opcode and data; split at I2C_SMBUS_BLOCK_MAX (32) */
+	if (total_len > I2C_SMBUS_BLOCK_MAX) {
+		ret = max77729_bulk_write(usbc_data->muic, OPCODE_WRITE,
+				I2C_SMBUS_BLOCK_MAX, write_values);
+		if (ret >= 0)
+			ret = max77729_write_reg(usbc_data->muic, OPCODE_WRITE_END,
+					write_values[I2C_SMBUS_BLOCK_MAX]);
+	} else {
+		ret = max77729_bulk_write(usbc_data->muic, OPCODE_WRITE,
+				total_len, write_values);
+		/* Write end of data by 0x00 */
+		if (ret >= 0)
+			ret = max77729_write_reg(usbc_data->muic, OPCODE_WRITE_END, 0x00);
+	}
 
 	if (opcode == OPCODE_SET_ALTERNATEMODE)
 		usbc_data->set_altmode_error = ret;
@@ -1927,6 +1868,7 @@ int max77729_i2c_opcode_write(struct max77729_usbc_platform_data *usbc_data,
 int max77729_i2c_opcode_read(struct max77729_usbc_platform_data *usbc_data,
 		u8 opcode, u8 length, u8 *values)
 {
+	int total_len = length + OPCODE_SIZE;
 	int size = 0;
 
 	if (length > OPCODE_DATA_LENGTH)
@@ -1936,16 +1878,32 @@ int max77729_i2c_opcode_read(struct max77729_usbc_platform_data *usbc_data,
 	 * We don't need to use opcode to get any feedback
 	 */
 
-	/* Read opcode data */
-	size = max77729_bulk_read(usbc_data->muic, OPCODE_READ,
-			length + OPCODE_SIZE, values);
+	/* Read opcode data; split at I2C_SMBUS_BLOCK_MAX (32) */
+	if (total_len > I2C_SMBUS_BLOCK_MAX) {
+		int ret;
 
+		size = max77729_bulk_read(usbc_data->muic, OPCODE_READ,
+				I2C_SMBUS_BLOCK_MAX, values);
+		if (size >= 0) {
+			ret = max77729_read_reg(usbc_data->muic,
+					OPCODE_READ + I2C_SMBUS_BLOCK_MAX,
+					&values[I2C_SMBUS_BLOCK_MAX]);
+			if (ret < 0)
+				size = ret;
+			else
+				size += 1;
+		}
+	} else {
+		size = max77729_bulk_read(usbc_data->muic, OPCODE_READ,
+				total_len, values);
+	}
 
 	msg_maxim("opcode 0x%x, read_length %d, ret_error %d",
-			opcode, length + OPCODE_SIZE, size);
-	print_hex_dump(KERN_ERR, "max77729: opcode_read: ",
-			DUMP_PREFIX_OFFSET, 16, 1, values,
-			length + OPCODE_SIZE, false);
+			opcode, total_len, size);
+	if (size >= 0)
+		print_hex_dump_debug("max77729: opcode_read: ",
+				DUMP_PREFIX_OFFSET, 16, 1, values,
+				total_len, false);
 	return size;
 }
 
@@ -2005,7 +1963,8 @@ void max77729_handle_qc_result(struct max77729_muic_data *muic_data, unsigned ch
 	switch (result) {
 	case 0:
 		pr_info("%s:%s QC2.0 Success\n", MUIC_DEV_NAME, __func__);
-		g_usbc_data->is_hvdcp = true;
+		if (g_usbc_data)
+			g_usbc_data->is_hvdcp = true;
 		pvalue.intval = POWER_SUPPLY_TYPE_USB_HVDCP;
 		psy_do_property("usb", set, POWER_SUPPLY_PROP_REAL_TYPE, pvalue);
 		break;
@@ -2037,7 +1996,7 @@ static void max77729_irq_execute(struct max77729_usbc_platform_data *usbc_data,
 		const usbc_cmd_data *cmd_data)
 {
 	int len = cmd_data->read_length;
-	unsigned char data[OPCODE_DATA_LENGTH] = {0,};
+	unsigned char data[OPCODE_MAX_LENGTH] = {0,};
 	u8 response = 0xff;
 	u8 vdm_opcode_header = 0x0;
 	UND_DATA_MSG_VDM_HEADER_Type vdm_header;
@@ -2048,9 +2007,13 @@ static void max77729_irq_execute(struct max77729_usbc_platform_data *usbc_data,
 	uint8_t W_DATA = 0x0;
 	u8 result = 0x0;
 
+	if (len < 0 || len > OPCODE_DATA_LENGTH)
+		return;
+
 	memset(&vdm_header, 0, sizeof(UND_DATA_MSG_VDM_HEADER_Type));
-	max77729_i2c_opcode_read(usbc_data, cmd_data->opcode,
-			len, data);
+	if (max77729_i2c_opcode_read(usbc_data, cmd_data->opcode,
+			len, data) < 0)
+		return;
 
 	/* opcode identifying the messsage type. (0x51)*/
 	response = data[0];
@@ -2214,11 +2177,13 @@ static void max77729_irq_execute(struct max77729_usbc_platform_data *usbc_data,
 							reqd_vdm_command &= 0x1F; /* Command bit, b4...0 */
 
 							if (reqd_vdm_command == Configure) {
-								W_DATA = 1 << (usbc_data->dp_selected_pin - 1);
-								/* Retry Configure message */
-								msg_maxim("Retry Configure message, W_DATA = %x, dp_selected_pin = %d",
-										W_DATA, usbc_data->dp_selected_pin);
-								max77729_vdm_process_set_DP_configure_mode_req(usbc_data, W_DATA);
+								W_DATA = (uint8_t)usbc_data->dp_selected_pin;
+								if (W_DATA) {
+									/* Retry Configure message */
+									msg_maxim("Retry Configure message, W_DATA = %x, dp_selected_pin = %d",
+											W_DATA, usbc_data->dp_selected_pin);
+									max77729_vdm_process_set_DP_configure_mode_req(usbc_data, W_DATA);
+								}
 							}
 						}
 						break;
@@ -2357,10 +2322,20 @@ static void max77729_usbc_cmd_run(struct max77729_usbc_platform_data *usbc_data)
 void max77729_usbc_opcode_write(struct max77729_usbc_platform_data *usbc_data,
 	usbc_cmd_data *write_op)
 {
-	usbc_cmd_queue_t *cmd_queue = &(usbc_data->usbc_cmd_queue);
+	usbc_cmd_queue_t *cmd_queue;
 	usbc_cmd_data execute_cmd_data;
 	usbc_cmd_data current_cmd;
 
+	if (!usbc_data || !write_op)
+		return;
+	if (write_op->write_length < 0 || write_op->write_length > OPCODE_DATA_LENGTH ||
+	    write_op->read_length < 0 || write_op->read_length > OPCODE_DATA_LENGTH) {
+		pr_err("invalid opcode(0x%02x) length w=%d r=%d",
+		       write_op->opcode, write_op->write_length, write_op->read_length);
+		return;
+	}
+
+	cmd_queue = &(usbc_data->usbc_cmd_queue);
 	mutex_lock(&usbc_data->op_lock);
 	init_usbc_cmd_data(&current_cmd);
 
@@ -2407,11 +2382,21 @@ void max77729_usbc_opcode_write(struct max77729_usbc_platform_data *usbc_data,
 void max77729_usbc_opcode_write_immediately(struct max77729_usbc_platform_data *usbc_data,
 	usbc_cmd_data *write_op)
 {
-	usbc_cmd_queue_t *cmd_queue = &(usbc_data->usbc_cmd_queue);
+	usbc_cmd_queue_t *cmd_queue;
 	usbc_cmd_data execute_cmd_data;
 	usbc_cmd_data current_cmd;
 	int wait_response_flag = 0;
 
+	if (!usbc_data || !write_op)
+		return;
+	if (write_op->write_length < 0 || write_op->write_length > OPCODE_DATA_LENGTH ||
+	    write_op->read_length < 0 || write_op->read_length > OPCODE_DATA_LENGTH) {
+		pr_err("invalid opcode(0x%02x) length w=%d r=%d",
+		       write_op->opcode, write_op->write_length, write_op->read_length);
+		return;
+	}
+
+	cmd_queue = &(usbc_data->usbc_cmd_queue);
 	mutex_lock(&usbc_data->op_lock);
 	init_usbc_cmd_data(&current_cmd);
 
@@ -2465,10 +2450,20 @@ void max77729_usbc_opcode_write_immediately(struct max77729_usbc_platform_data *
 void max77729_usbc_opcode_read(struct max77729_usbc_platform_data *usbc_data,
 	usbc_cmd_data *read_op)
 {
-	usbc_cmd_queue_t *cmd_queue = &(usbc_data->usbc_cmd_queue);
+	usbc_cmd_queue_t *cmd_queue;
 	usbc_cmd_data execute_cmd_data;
 	usbc_cmd_data current_cmd;
 
+	if (!usbc_data || !read_op)
+		return;
+	if (read_op->write_length < 0 || read_op->write_length > OPCODE_DATA_LENGTH ||
+	    read_op->read_length < 0 || read_op->read_length > OPCODE_DATA_LENGTH) {
+		pr_err("invalid opcode(0x%02x) length w=%d r=%d",
+		       read_op->opcode, read_op->write_length, read_op->read_length);
+		return;
+	}
+
+	cmd_queue = &(usbc_data->usbc_cmd_queue);
 	mutex_lock(&usbc_data->op_lock);
 	init_usbc_cmd_data(&current_cmd);
 
@@ -2477,7 +2472,8 @@ void max77729_usbc_opcode_read(struct max77729_usbc_platform_data *usbc_data,
 	execute_cmd_data.opcode = read_op->opcode;
 	execute_cmd_data.write_length = read_op->write_length;
 	execute_cmd_data.is_uvdm = read_op->is_uvdm;
-	memcpy(execute_cmd_data.write_data, read_op->write_data, read_op->write_length);
+	if (read_op->write_length)
+		memcpy(execute_cmd_data.write_data, read_op->write_data, read_op->write_length);
 	execute_cmd_data.seq = OPCODE_READ_SEQ;
 	enqueue_usbc_cmd(cmd_queue, &execute_cmd_data);
 
@@ -2515,9 +2511,18 @@ void max77729_usbc_opcode_read(struct max77729_usbc_platform_data *usbc_data,
 void max77729_usbc_opcode_update(struct max77729_usbc_platform_data *usbc_data,
 	usbc_cmd_data *update_op)
 {
-	usbc_cmd_queue_t *cmd_queue = &(usbc_data->usbc_cmd_queue);
+	usbc_cmd_queue_t *cmd_queue;
 	usbc_cmd_data execute_cmd_data;
 	usbc_cmd_data current_cmd;
+
+	if (!usbc_data || !update_op)
+		return;
+	if (update_op->write_length < 0 || update_op->write_length > OPCODE_DATA_LENGTH ||
+	    update_op->read_length < 0 || update_op->read_length > OPCODE_DATA_LENGTH) {
+		pr_err("invalid opcode(0x%02x) length w=%d r=%d",
+		       update_op->opcode, update_op->write_length, update_op->read_length);
+		return;
+	}
 
 	switch (update_op->opcode) {
 	case OPCODE_BCCTRL1_R:
@@ -2538,6 +2543,7 @@ void max77729_usbc_opcode_update(struct max77729_usbc_platform_data *usbc_data,
 		return;
 	}
 
+	cmd_queue = &(usbc_data->usbc_cmd_queue);
 	mutex_lock(&usbc_data->op_lock);
 	init_usbc_cmd_data(&current_cmd);
 
@@ -2546,7 +2552,6 @@ void max77729_usbc_opcode_update(struct max77729_usbc_platform_data *usbc_data,
 	execute_cmd_data.opcode = update_op->opcode;
 	execute_cmd_data.write_length = 0;
 	execute_cmd_data.is_uvdm = update_op->is_uvdm;
-	memcpy(execute_cmd_data.write_data, update_op->write_data, update_op->write_length);
 	execute_cmd_data.seq = OPCODE_UPDATE_SEQ;
 	enqueue_usbc_cmd(cmd_queue, &execute_cmd_data);
 
@@ -2586,18 +2591,27 @@ void max77729_usbc_opcode_update(struct max77729_usbc_platform_data *usbc_data,
 void max77729_usbc_opcode_push(struct max77729_usbc_platform_data *usbc_data,
 	usbc_cmd_data *read_op)
 {
-	usbc_cmd_queue_t *cmd_queue = &(usbc_data->usbc_cmd_queue);
+	usbc_cmd_queue_t *cmd_queue;
 	usbc_cmd_data execute_cmd_data;
-	usbc_cmd_data current_cmd;
 
-	init_usbc_cmd_data(&current_cmd);
+	if (!usbc_data || !read_op)
+		return;
+	if (read_op->write_length < 0 || read_op->write_length > OPCODE_DATA_LENGTH ||
+	    read_op->read_length < 0 || read_op->read_length > OPCODE_DATA_LENGTH) {
+		pr_err("invalid opcode(0x%02x) length w=%d r=%d",
+		       read_op->opcode, read_op->write_length, read_op->read_length);
+		return;
+	}
+
+	cmd_queue = &(usbc_data->usbc_cmd_queue);
 
 	/* the messages sent to USBC. */
 	init_usbc_cmd_data(&execute_cmd_data);
 	execute_cmd_data.opcode = read_op->opcode;
 	execute_cmd_data.write_length = read_op->write_length;
 	execute_cmd_data.is_uvdm = read_op->is_uvdm;
-	memcpy(execute_cmd_data.write_data, read_op->write_data, read_op->write_length);
+	if (read_op->write_length)
+		memcpy(execute_cmd_data.write_data, read_op->write_data, read_op->write_length);
 	execute_cmd_data.seq = OPCODE_PUSH_SEQ;
 	enqueue_usbc_cmd(cmd_queue, &execute_cmd_data);
 
@@ -2616,10 +2630,23 @@ void max77729_usbc_opcode_push(struct max77729_usbc_platform_data *usbc_data,
 void max77729_usbc_opcode_rw(struct max77729_usbc_platform_data *usbc_data,
 	usbc_cmd_data *read_op, usbc_cmd_data *write_op)
 {
-	usbc_cmd_queue_t *cmd_queue = &(usbc_data->usbc_cmd_queue);
+	usbc_cmd_queue_t *cmd_queue;
 	usbc_cmd_data execute_cmd_data;
 	usbc_cmd_data current_cmd;
 
+	if (!usbc_data || !read_op || !write_op)
+		return;
+	if (read_op->write_length < 0 || read_op->write_length > OPCODE_DATA_LENGTH ||
+	    read_op->read_length < 0 || read_op->read_length > OPCODE_DATA_LENGTH ||
+	    write_op->write_length < 0 || write_op->write_length > OPCODE_DATA_LENGTH ||
+	    write_op->read_length < 0 || write_op->read_length > OPCODE_DATA_LENGTH) {
+		pr_err("invalid rw opcode lengths r(0x%02x w=%d r=%d) w(0x%02x w=%d r=%d)",
+		       read_op->opcode, read_op->write_length, read_op->read_length,
+		       write_op->opcode, write_op->write_length, write_op->read_length);
+		return;
+	}
+
+	cmd_queue = &(usbc_data->usbc_cmd_queue);
 	mutex_lock(&usbc_data->op_lock);
 	init_usbc_cmd_data(&current_cmd);
 
@@ -2628,7 +2655,8 @@ void max77729_usbc_opcode_rw(struct max77729_usbc_platform_data *usbc_data,
 	execute_cmd_data.opcode = read_op->opcode;
 	execute_cmd_data.write_length = read_op->write_length;
 	execute_cmd_data.is_uvdm = read_op->is_uvdm;
-	memcpy(execute_cmd_data.write_data, read_op->write_data, read_op->write_length);
+	if (read_op->write_length)
+		memcpy(execute_cmd_data.write_data, read_op->write_data, read_op->write_length);
 	execute_cmd_data.seq = OPCODE_RW_SEQ;
 	enqueue_usbc_cmd(cmd_queue, &execute_cmd_data);
 
@@ -3297,6 +3325,7 @@ static int max77729_usbc_probe(struct platform_device *pdev)
 	usbc_data->usbc_cmd_queue.rear = NULL;
 	usbc_data->opcode_stamp = 0;
 	mutex_init(&usbc_data->op_lock);
+	mutex_init(&usbc_data->vdm_lock);
 	usbc_data->vconn_en = 1;
 	usbc_data->cc_pin_status = NO_DETERMINATION;
 
@@ -3429,6 +3458,7 @@ static int max77729_usbc_remove(struct platform_device *pdev)
 	usbc_data->hmd_list = NULL;
 	mutex_destroy(&usbc_data->hmd_power_lock);
 	mutex_destroy(&usbc_data->op_lock);
+	mutex_destroy(&usbc_data->vdm_lock);
 	free_irq(usbc_data->irq_apcmd, usbc_data);
 	free_irq(usbc_data->irq_sysmsg, usbc_data);
 	free_irq(usbc_data->irq_vdm0, usbc_data);

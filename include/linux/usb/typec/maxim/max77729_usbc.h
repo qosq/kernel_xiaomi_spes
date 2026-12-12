@@ -243,6 +243,7 @@ struct max77729_usbc_platform_data {
 	usbc_cmd_data last_opcode;
 	unsigned long opcode_stamp;
 	struct mutex op_lock;
+	struct mutex vdm_lock;
 
 	/* F/W opcode command data */
 	usbc_cmd_queue_t usbc_cmd_queue;

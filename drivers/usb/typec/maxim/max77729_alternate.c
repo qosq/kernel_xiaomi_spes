@@ -131,16 +131,6 @@ static char VDM_MSG_IRQ_State_Print[9][40] = {
 	/* {"DP_Pin_Assignment_F"}, */
 /* }; */
 
-static uint8_t DP_Pin_Assignment_Data[7] = {
-	DP_PIN_ASSIGNMENT_NODE,
-	DP_PIN_ASSIGNMENT_A,
-	DP_PIN_ASSIGNMENT_B,
-	DP_PIN_ASSIGNMENT_C,
-	DP_PIN_ASSIGNMENT_D,
-	DP_PIN_ASSIGNMENT_E,
-	DP_PIN_ASSIGNMENT_F,
-};
-
 int max77729_process_check_accessory(void *data)
 {
 	return 1;
@@ -231,17 +221,25 @@ static int max77729_vdm_process_discover_svids(void *data, char *vdm_data, int l
 	struct max77729_usbc_platform_data *usbpd_data = data;
 
 	uint16_t svid = 0;
-	uint16_t i = 0;
+	int i = 0;
 	DIS_MODE_DP_CAPA_Type *pDP_DIS_MODE = (DIS_MODE_DP_CAPA_Type *)&vdm_data[0];
 	/* Number_of_obj has msg_header & vdm_header, each vdo has 2 svids */
 	/* This logic can work until Max VDOs 12 */
-	int num_of_vdos = (pDP_DIS_MODE->MSG_HEADER.BITS.Number_of_obj - 2) * 2;
-	UND_VDO1_Type  *DATA_MSG_VDO1 = (UND_VDO1_Type  *)&vdm_data[8];
+	int num_of_vdos;
+	UND_VDO1_Type *DATA_MSG_VDO1;
+
+	if (len < 12)
+		return -EINVAL;
+
+	num_of_vdos = ((int)pDP_DIS_MODE->MSG_HEADER.BITS.Number_of_obj - 2) * 2;
+	if (num_of_vdos < 0)
+		num_of_vdos = 0;
+	DATA_MSG_VDO1 = (UND_VDO1_Type *)&vdm_data[8];
 	usbpd_data->SVID_DP = 0;
 	usbpd_data->SVID_0 = DATA_MSG_VDO1->BITS.SVID_0;
 	usbpd_data->SVID_1 = DATA_MSG_VDO1->BITS.SVID_1;
 
-	for (i = 0; i < num_of_vdos; i++) {
+	for (i = 0; i < num_of_vdos && (8 + i * 2 + 2) <= len; i++) {
 		memcpy(&svid, &vdm_data[8 + i * 2], 2);
 		if (svid == TypeC_DP_SUPPORT) {
 			msg_maxim("svid_%d : 0x%X", i, svid);
@@ -388,14 +386,12 @@ static int max77729_vdm_dp_status_update(void *data, char *vdm_data, int len)
 				multi_func = DP_STATUS->DATA_DP_STATUS_UPDATE.BITS.Multi_Function_Preference;
 				pin_sel = max77729_vdm_dp_select_pin(usbpd_data, multi_func);
 				usbpd_data->dp_selected_pin = pin_sel;
-				W_DATA = DP_Pin_Assignment_Data[pin_sel];
+				W_DATA = (uint8_t)pin_sel;
 
-				/*msg_maxim("multi_func_preference %d,  %s, W_DATA : %d",
-					multi_func, DP_Pin_Assignment_Print[pin_sel], W_DATA);*/
-
-				max77729_vdm_process_set_DP_configure_mode_req(data, W_DATA);
-
-				usbpd_data->is_sent_pin_configuration = 1;
+				if (W_DATA) {
+					max77729_vdm_process_set_DP_configure_mode_req(data, W_DATA);
+					usbpd_data->is_sent_pin_configuration = 1;
+				}
 			} /*else {
 				msg_maxim("pin configuration is already sent as %s!",
 					DP_Pin_Assignment_Print[usbpd_data->dp_selected_pin]);
@@ -441,13 +437,12 @@ static int max77729_vdm_dp_attention(void *data, char *vdm_data, int len)
 			multi_func = DP_ATTENTION->DATA_MSG_DP_STATUS.BITS.Multi_Function_Preference;
 			pin_sel = max77729_vdm_dp_select_pin(usbpd_data, multi_func);
 			usbpd_data->dp_selected_pin = pin_sel;
-			W_DATA = DP_Pin_Assignment_Data[pin_sel];
+			W_DATA = (uint8_t)pin_sel;
 
-			/*msg_maxim("multi_func_preference %d, %s, W_DATA : %d\n",
-				 multi_func, DP_Pin_Assignment_Print[pin_sel], W_DATA);*/
-
-			max77729_vdm_process_set_DP_configure_mode_req(data, W_DATA);
-			usbpd_data->is_sent_pin_configuration = 1;
+			if (W_DATA) {
+				max77729_vdm_process_set_DP_configure_mode_req(data, W_DATA);
+				usbpd_data->is_sent_pin_configuration = 1;
+			}
 		} /*else {
 			msg_maxim("%s : pin configuration is already sent as %s!\n", __func__,
 				DP_Pin_Assignment_Print[usbpd_data->dp_selected_pin]);
@@ -488,13 +483,18 @@ static int max77729_vdm_dp_configure(void *data, char *vdm_data, int len)
 void max77729_vdm_message_handler(struct max77729_usbc_platform_data *usbpd_data,
 	char *opcode_data, int len)
 {
-	unsigned char vdm_data[OPCODE_DATA_LENGTH] = {0,};
+	unsigned char vdm_data[OPCODE_MAX_LENGTH] = {0,};
 	UND_DATA_MSG_ID_HEADER_Type *DATA_MSG_ID = NULL;
 	UND_PRODUCT_VDO_Type *DATA_MSG_PRODUCT = NULL;
 	UND_DATA_MSG_VDM_HEADER_Type vdm_header;
 
+	if (!usbpd_data || !opcode_data || len <= 0 || len > sizeof(vdm_data))
+		return;
+
 	memset(&vdm_header, 0, sizeof(UND_DATA_MSG_VDM_HEADER_Type));
 	memcpy(vdm_data, opcode_data, len);
+	if (len < 8)
+		return;
 	memcpy(&vdm_header, &vdm_data[4], sizeof(vdm_header));
 	if ((vdm_header.BITS.VDM_command_type) == SEC_UVDM_RESPONDER_NAK) {
 		msg_maxim("IGNORE THE NAK RESPONSE !!![%d]", vdm_data[1]);
