@@ -3940,6 +3940,80 @@ static int usb_icl_vote_callback(struct votable *votable, void *data,
 	return 0;
 }
 
+static void max77729_charger_free_irqs(struct max77729_charger_data *charger)
+{
+	if (charger->irq_sysovlo_wake) {
+		disable_irq_wake(charger->irq_sysovlo);
+		charger->irq_sysovlo_wake = false;
+	}
+	if (charger->irq_sysovlo_requested) {
+		free_irq(charger->irq_sysovlo, charger);
+		charger->irq_sysovlo_requested = false;
+	}
+#if defined(CONFIG_MAX77729_CHECK_B2SOVRC)
+	if (charger->irq_bat_requested) {
+		free_irq(charger->irq_bat, charger);
+		charger->irq_bat_requested = false;
+	}
+#endif
+	if (charger->irq_batp_requested) {
+		free_irq(charger->irq_batp, charger);
+		charger->irq_batp_requested = false;
+	}
+	if (charger->irq_aicl_requested) {
+		free_irq(charger->irq_aicl, charger);
+		charger->irq_aicl_requested = false;
+		charger->irq_aicl_enabled = -1;
+	}
+	if (charger->irq_bypass_requested) {
+		free_irq(charger->irq_bypass, charger);
+		charger->irq_bypass_requested = false;
+	}
+	if (charger->irq_chgin_requested) {
+		free_irq(charger->irq_chgin, charger);
+		charger->irq_chgin_requested = false;
+	}
+}
+
+static void max77729_charger_cancel_works(struct max77729_charger_data *charger)
+{
+	WRITE_ONCE(charger->plugged_in, false);
+	cancel_delayed_work_sync(&charger->chgin_work);
+	WRITE_ONCE(charger->plugged_in, false);
+	cancel_delayed_work_sync(&charger->aicl_work);
+	cancel_delayed_work_sync(&charger->redet_work);
+	cancel_delayed_work_sync(&charger->adapter_change_work);
+	cancel_delayed_work_sync(&charger->redet_work);
+	cancel_delayed_work_sync(&charger->notify_work);
+	cancel_delayed_work_sync(&charger->period_work);
+	cancel_delayed_work_sync(&charger->batt_notify_work);
+	cancel_delayed_work_sync(&charger->isr_work);
+}
+
+static void max77729_charger_destroy_votables(struct max77729_charger_data *charger)
+{
+	if (charger->chgctrl_votable) {
+		destroy_votable(charger->chgctrl_votable);
+		charger->chgctrl_votable = NULL;
+	}
+	if (charger->fv_votable) {
+		destroy_votable(charger->fv_votable);
+		charger->fv_votable = NULL;
+	}
+	if (charger->mainfcc_votable) {
+		destroy_votable(charger->mainfcc_votable);
+		charger->mainfcc_votable = NULL;
+	}
+	if (charger->fcc_votable) {
+		destroy_votable(charger->fcc_votable);
+		charger->fcc_votable = NULL;
+	}
+	if (charger->usb_icl_votable) {
+		destroy_votable(charger->usb_icl_votable);
+		charger->usb_icl_votable = NULL;
+	}
+}
+
 static int max77729_charger_probe(struct platform_device *pdev)
 {
 	struct max77729_dev *max77729 = dev_get_drvdata(pdev->dev.parent);
@@ -4005,56 +4079,15 @@ static int max77729_charger_probe(struct platform_device *pdev)
 	charger->input_current = max77729_get_input_current(charger);
 	charger->charging_current = max77729_get_charge_current(charger);
 
-	(void)debugfs_create_file("max77729-regs",
+	charger->debugfs_entry = debugfs_create_file("max77729-regs",
 				S_IRUGO, NULL, (void *)charger,
 				  &max77729_debugfs_fops);
 
 	charger->wqueue = create_singlethread_workqueue(dev_name(&pdev->dev));
 	if (!charger->wqueue) {
 		pr_err("%s: Fail to Create Workqueue\n", __func__);
-		goto err_pdata_free;
-	}
-	charger->chgin_ws = wakeup_source_register(&pdev->dev, "charger->chgin");
-	charger->aicl_ws = wakeup_source_register(&pdev->dev, "charger-aicl");
-	charger->wc_current_ws = wakeup_source_register(&pdev->dev, "charger->wc-current");
-	charger->otg_ws = wakeup_source_register(&pdev->dev, "charger->otg");
-
-	charger_cfg.drv_data = charger;
-	charger->psy_chg = devm_power_supply_register(&pdev->dev,
-				&max77729_charger_power_supply_desc, &charger_cfg);
-	if (IS_ERR(charger->psy_chg)) {
-		ret = PTR_ERR(charger->psy_chg);
-		pr_err("%s: Failed to Register psy_chg(%d)\n", __func__, ret);
-	}
-	//pr_err("max77729_charger_probe register psy_chg:0x%x\n", (char *)(charger->psy_chg));
-
-	charger->psy_otg = devm_power_supply_register(&pdev->dev,
-				  &otg_power_supply_desc, &charger_cfg);
-	if (IS_ERR(charger->psy_otg)) {
-		ret = PTR_ERR(charger->psy_otg);
-		pr_err("%s: Failed to Register otg_chg(%d)\n", __func__, ret);
-	}
-
-#if !defined(CONFIG_NOPMI_CHARGER)
-	charger->psy_usb = devm_power_supply_register(&pdev->dev,
-				  &usb_power_supply_desc, &charger_cfg);
-	if (IS_ERR(charger->psy_usb)) {
-		ret = PTR_ERR(charger->psy_usb);
-		pr_err("%s: Failed to Register usb_chg(%d)\n", __func__, ret);
-	}
-
-	charger->psy_batt = devm_power_supply_register(&pdev->dev,
-				  &batt_power_supply_desc, &charger_cfg);
-	if (IS_ERR(charger->psy_batt)) {
-		ret = PTR_ERR(charger->psy_batt);
-		pr_err("%s: Failed to Register psy_batt(%d)\n", __func__, ret);
-	}
-	//pr_err("max77729_charger_probe register psy_batt:0x%x\n", (char *)(charger->psy_batt));
-#endif
-
-	charger->psy_bms = power_supply_get_by_name("bms");
-	if (!charger->psy_bms) {
-		pr_err("%s get bms psy fail\n", __func__);
+		ret = -ENOMEM;
+		goto err_debugfs;
 	}
 
 	INIT_DELAYED_WORK(&charger->redet_work, max77729_redet_work);
@@ -4064,15 +4097,20 @@ static int max77729_charger_probe(struct platform_device *pdev)
 	INIT_DELAYED_WORK(&charger->batt_notify_work, max77729_batt_notify_work);
 	INIT_DELAYED_WORK(&charger->period_work, max77729_period_work);
 	INIT_DELAYED_WORK(&charger->adapter_change_work, max77729_adapter_changed_work);
+	INIT_DELAYED_WORK(&charger->isr_work, max77729_chg_isr_work);
+
+	charger->chgin_ws = wakeup_source_register(&pdev->dev, "charger->chgin");
+	charger->aicl_ws = wakeup_source_register(&pdev->dev, "charger-aicl");
+	charger->wc_current_ws = wakeup_source_register(&pdev->dev, "charger->wc-current");
+	charger->otg_ws = wakeup_source_register(&pdev->dev, "charger->otg");
 
 	charger->usb_icl_votable = create_votable("USB_ICL", VOTE_MIN,
 					usb_icl_vote_callback,
 					charger);
 	if (IS_ERR(charger->usb_icl_votable)) {
 		ret = PTR_ERR(charger->usb_icl_votable);
-		destroy_votable(charger->usb_icl_votable);
 		charger->usb_icl_votable = NULL;
-		goto err_power_supply_registers;
+		goto err_votables;
 	}
 
 	charger->fcc_votable = create_votable("FCC", VOTE_MIN,
@@ -4080,9 +4118,8 @@ static int max77729_charger_probe(struct platform_device *pdev)
 						charger);
 	if (IS_ERR(charger->fcc_votable)) {
 		ret = PTR_ERR(charger->fcc_votable);
-		destroy_votable(charger->fcc_votable);
 		charger->fcc_votable = NULL;
-		goto err_power_supply_registers;
+		goto err_votables;
 	}
 
  	charger->mainfcc_votable = create_votable("MAIN_FCC", VOTE_MIN,
@@ -4090,9 +4127,8 @@ static int max77729_charger_probe(struct platform_device *pdev)
 						charger);
 	if (IS_ERR(charger->mainfcc_votable)) {
 		ret = PTR_ERR(charger->mainfcc_votable);
-		destroy_votable(charger->mainfcc_votable);
 		charger->mainfcc_votable = NULL;
-		goto err_power_supply_registers;
+		goto err_votables;
 	}
 
 	charger->fv_votable = create_votable("FV", VOTE_MIN,
@@ -4100,9 +4136,8 @@ static int max77729_charger_probe(struct platform_device *pdev)
 					charger);
 	if (IS_ERR(charger->fv_votable)) {
 		ret = PTR_ERR(charger->fv_votable);
-		destroy_votable(charger->fv_votable);
 		charger->fv_votable = NULL;
-		goto err_power_supply_registers;
+		goto err_votables;
 	}
 
  	charger->chgctrl_votable = create_votable("CHG_CTRL", VOTE_MIN,
@@ -4110,15 +4145,56 @@ static int max77729_charger_probe(struct platform_device *pdev)
 					charger);
 	if (IS_ERR(charger->chgctrl_votable)) {
 		ret = PTR_ERR(charger->chgctrl_votable);
-		destroy_votable(charger->chgctrl_votable);
 		charger->chgctrl_votable = NULL;
+		goto err_votables;
+	}
+
+	charger_cfg.drv_data = charger;
+	charger->psy_chg = power_supply_register(&pdev->dev,
+				&max77729_charger_power_supply_desc, &charger_cfg);
+	if (IS_ERR(charger->psy_chg)) {
+		ret = PTR_ERR(charger->psy_chg);
+		charger->psy_chg = NULL;
+		pr_err("%s: Failed to Register psy_chg(%d)\n", __func__, ret);
+		goto err_power_supply_registers;
+	}
+	//pr_err("max77729_charger_probe register psy_chg:0x%x\n", (char *)(charger->psy_chg));
+
+	charger->psy_otg = power_supply_register(&pdev->dev,
+				  &otg_power_supply_desc, &charger_cfg);
+	if (IS_ERR(charger->psy_otg)) {
+		ret = PTR_ERR(charger->psy_otg);
+		charger->psy_otg = NULL;
+		pr_err("%s: Failed to Register otg_chg(%d)\n", __func__, ret);
 		goto err_power_supply_registers;
 	}
 
+#if !defined(CONFIG_NOPMI_CHARGER)
+	charger->psy_usb = power_supply_register(&pdev->dev,
+				  &usb_power_supply_desc, &charger_cfg);
+	if (IS_ERR(charger->psy_usb)) {
+		ret = PTR_ERR(charger->psy_usb);
+		charger->psy_usb = NULL;
+		pr_err("%s: Failed to Register usb_chg(%d)\n", __func__, ret);
+		goto err_power_supply_registers;
+	}
+
+	charger->psy_batt = power_supply_register(&pdev->dev,
+				  &batt_power_supply_desc, &charger_cfg);
+	if (IS_ERR(charger->psy_batt)) {
+		ret = PTR_ERR(charger->psy_batt);
+		charger->psy_batt = NULL;
+		pr_err("%s: Failed to Register psy_batt(%d)\n", __func__, ret);
+		goto err_power_supply_registers;
+	}
+	//pr_err("max77729_charger_probe register psy_batt:0x%x\n", (char *)(charger->psy_batt));
+#endif
+
+	if (!max77729_get_cached_psy(&charger->psy_bms, "bms"))
+		pr_err("%s get bms psy fail\n", __func__);
+
 	if (0)           //disable charger irq
 	if (charger->pdata->chg_irq) {
-		INIT_DELAYED_WORK(&charger->isr_work, max77729_chg_isr_work);
-
 		ret = request_threaded_irq(charger->pdata->chg_irq, NULL,
 				max77729_chg_irq_thread, 0,
 				"charger-irq", charger);
@@ -4145,6 +4221,7 @@ static int max77729_charger_probe(struct platform_device *pdev)
 				__func__, ret);
 			goto err_irq;
 		}
+		charger->irq_chgin_requested = true;
 	}
 
 #if 0
@@ -4164,6 +4241,8 @@ static int max77729_charger_probe(struct platform_device *pdev)
 	if (ret < 0)
 		pr_err("%s: fail to request bypass IRQ: %d: %d\n",
 		       __func__, charger->irq_bypass, ret);
+	else
+		charger->irq_bypass_requested = true;
 
 	charger->irq_aicl_enabled = -1;
 	charger->irq_aicl = pdata->irq_base + MAX77729_CHG_IRQ_AICL_I;
@@ -4181,6 +4260,8 @@ static int max77729_charger_probe(struct platform_device *pdev)
 	if (ret < 0)
 		pr_err("%s: fail to request Battery Presense IRQ: %d: %d\n",
 		       __func__, charger->irq_batp, ret);
+	else
+		charger->irq_batp_requested = true;
 
 #if defined(CONFIG_MAX77729_CHECK_B2SOVRC)
 	if ((sec_debug_get_debug_level() & 0x1) == 0x1) {
@@ -4192,6 +4273,8 @@ static int max77729_charger_probe(struct platform_device *pdev)
 		if (ret < 0)
 			pr_err("%s: fail to request Battery IRQ: %d: %d\n",
 				   __func__, charger->irq_bat, ret);
+		else
+			charger->irq_bat_requested = true;
 	}
 #endif
 
@@ -4200,6 +4283,7 @@ static int max77729_charger_probe(struct platform_device *pdev)
 		if(!charger->sysovlo_ws)
 		{
 			pr_err("%s: fail to register charger->sysovlo_ws\n",__func__);
+			ret = -ENOMEM;
 			goto err_power_supply_register_sysovlo;
 		}
 		/* Enable BIAS */
@@ -4211,10 +4295,16 @@ static int max77729_charger_probe(struct platform_device *pdev)
 		ret = request_threaded_irq(charger->irq_sysovlo, NULL,
 						max77729_sysovlo_irq, 0,
 						"sysovlo-irq", charger);
-		if (ret < 0)
+		if (ret < 0) {
 			pr_err("%s: fail to request sysovlo IRQ: %d: %d\n",
 			       __func__, charger->irq_sysovlo, ret);
-		enable_irq_wake(charger->irq_sysovlo);
+		} else {
+			charger->irq_sysovlo_requested = true;
+			if (enable_irq_wake(charger->irq_sysovlo) < 0)
+				pr_err("%s: Failed to Enable Wakeup sysovlo IRQ\n", __func__);
+			else
+				charger->irq_sysovlo_wake = true;
+		}
 	}
 
 	ret = max77729_chg_create_attrs(&charger->psy_chg->dev);
@@ -4229,18 +4319,13 @@ static int max77729_charger_probe(struct platform_device *pdev)
 		goto err_atts;
 	}
 
-	/* watchdog kick */
-	/* max77729_chg_set_wdtmr_kick(charger); */
-    /* if (g_usbc_data) */
-		/* max77729_rerun_chgdet(g_usbc_data);   //trigger the next detecion routine */
 	if (!max77729_read_reg(charger->muic, REG_BC_STATUS, &reg_data) &&
 	    (reg_data & BIT_VBUSDet))
 		WRITE_ONCE(charger->plugged_in, true);
- 	schedule_delayed_work(&charger->adapter_change_work, msecs_to_jiffies(1500));
-     /* schedule_delayed_work(&charger->notify_work, msecs_to_jiffies(10000)); */
 
-	/* schedule_delayed_work(&charger->period_work, msecs_to_jiffies(15000)); */
-	g_max77729_charger = charger;
+	WRITE_ONCE(g_max77729_charger, charger);
+
+ 	schedule_delayed_work(&charger->adapter_change_work, msecs_to_jiffies(1500));
 
 	vote(charger->usb_icl_votable, MAX77729_CHG_VOTER, true, 500);
 	vote(charger->fcc_votable, PROFILE_CHG_VOTER, true, CHG_FCC_CURR_MAX);
@@ -4248,16 +4333,60 @@ static int max77729_charger_probe(struct platform_device *pdev)
 	return 0;
 
 err_atts:
-	/* free_irq(charger->pdata->chg_irq, charger); */
 err_power_supply_register_sysovlo:
-	wakeup_source_unregister(charger->sysovlo_ws);
 err_irq:
 err_power_supply_registers:
+err_votables:
+	WRITE_ONCE(g_max77729_charger, NULL);
+	debugfs_remove(charger->debugfs_entry);
+	charger->debugfs_entry = NULL;
+	if (charger->psy_otg) {
+		power_supply_unregister(charger->psy_otg);
+		charger->psy_otg = NULL;
+	}
+	if (charger->psy_chg) {
+		power_supply_unregister(charger->psy_chg);
+		charger->psy_chg = NULL;
+	}
+	max77729_charger_free_irqs(charger);
+	max77729_charger_cancel_works(charger);
+	if (charger->wqueue) {
+		destroy_workqueue(charger->wqueue);
+		charger->wqueue = NULL;
+	}
+#if !defined(CONFIG_NOPMI_CHARGER)
+	if (charger->psy_batt) {
+		power_supply_unregister(charger->psy_batt);
+		charger->psy_batt = NULL;
+	}
+	if (charger->psy_usb) {
+		power_supply_unregister(charger->psy_usb);
+		charger->psy_usb = NULL;
+	}
+#else
+	if (charger->psy_batt) {
+		power_supply_put(charger->psy_batt);
+		charger->psy_batt = NULL;
+	}
+	if (charger->psy_usb) {
+		power_supply_put(charger->psy_usb);
+		charger->psy_usb = NULL;
+	}
+#endif
+	if (charger->psy_bms) {
+		power_supply_put(charger->psy_bms);
+		charger->psy_bms = NULL;
+	}
+	max77729_charger_destroy_votables(charger);
+	wakeup_source_unregister(charger->sysovlo_ws);
 	wakeup_source_unregister(charger->otg_ws);
 	wakeup_source_unregister(charger->wc_current_ws);
 	wakeup_source_unregister(charger->aicl_ws);
 	wakeup_source_unregister(charger->chgin_ws);
-	destroy_workqueue(charger->wqueue);
+err_debugfs:
+	debugfs_remove(charger->debugfs_entry);
+	charger->debugfs_entry = NULL;
+	platform_set_drvdata(pdev, NULL);
 err_pdata_free:
 	mutex_destroy(&charger->mode_mutex);
 	mutex_destroy(&charger->charger_mutex);
@@ -4273,7 +4402,60 @@ static int max77729_charger_remove(struct platform_device *pdev)
 
 	pr_info("%s: ++\n", __func__);
 
-	destroy_workqueue(charger->wqueue);
+	if (!charger)
+		return 0;
+
+	WRITE_ONCE(g_max77729_charger, NULL);
+	debugfs_remove(charger->debugfs_entry);
+	charger->debugfs_entry = NULL;
+
+	if (charger->psy_otg) {
+		power_supply_unregister(charger->psy_otg);
+		charger->psy_otg = NULL;
+	}
+	if (charger->psy_chg) {
+		power_supply_unregister(charger->psy_chg);
+		charger->psy_chg = NULL;
+	}
+
+	max77729_charger_free_irqs(charger);
+	max77729_charger_cancel_works(charger);
+	if (charger->wqueue) {
+		destroy_workqueue(charger->wqueue);
+		charger->wqueue = NULL;
+	}
+
+#if !defined(CONFIG_NOPMI_CHARGER)
+	if (charger->psy_batt) {
+		power_supply_unregister(charger->psy_batt);
+		charger->psy_batt = NULL;
+	}
+	if (charger->psy_usb) {
+		power_supply_unregister(charger->psy_usb);
+		charger->psy_usb = NULL;
+	}
+#else
+	if (charger->psy_batt) {
+		power_supply_put(charger->psy_batt);
+		charger->psy_batt = NULL;
+	}
+	if (charger->psy_usb) {
+		power_supply_put(charger->psy_usb);
+		charger->psy_usb = NULL;
+	}
+#endif
+	if (charger->psy_bms) {
+		power_supply_put(charger->psy_bms);
+		charger->psy_bms = NULL;
+	}
+
+	max77729_charger_destroy_votables(charger);
+
+	wakeup_source_unregister(charger->sysovlo_ws);
+	wakeup_source_unregister(charger->otg_ws);
+	wakeup_source_unregister(charger->wc_current_ws);
+	wakeup_source_unregister(charger->aicl_ws);
+	wakeup_source_unregister(charger->chgin_ws);
 
 	if (charger->i2c) {
 		u8 reg_data;
@@ -4290,21 +4472,10 @@ static int max77729_charger_remove(struct platform_device *pdev)
 		pr_err("%s: no max77729 i2c client\n", __func__);
 	}
 
-	/* if (charger->irq_sysovlo) */
-		/* free_irq(charger->irq_sysovlo, charger); */
-	/* if (charger->pdata->chg_irq) */
-		/* free_irq(charger->pdata->chg_irq, charger); */
-	if (charger->psy_chg)
-		power_supply_unregister(charger->psy_chg);
-	if (charger->psy_otg)
-		power_supply_unregister(charger->psy_otg);
-
-	wakeup_source_unregister(charger->sysovlo_ws);
-	wakeup_source_unregister(charger->otg_ws);
-	wakeup_source_unregister(charger->wc_current_ws);
-	wakeup_source_unregister(charger->aicl_ws);
-	wakeup_source_unregister(charger->chgin_ws);
-
+	platform_set_drvdata(pdev, NULL);
+	mutex_destroy(&charger->mode_mutex);
+	mutex_destroy(&charger->charger_mutex);
+	kfree(charger->pdata);
 	kfree(charger);
 
 	pr_info("%s: --\n", __func__);
@@ -4368,10 +4539,16 @@ static void max77729_charger_shutdown(struct platform_device *pdev)
 	struct max77729_charger_data *charger = platform_get_drvdata(pdev);
 
 	pr_info("%s: ++\n", __func__);
+	if (!charger)
+		return;
+
+	max77729_charger_free_irqs(charger);
+	max77729_charger_cancel_works(charger);
+	charger->batt_notify_count = 0;
 
 #if defined(CONFIG_SEC_FACTORY)
 	if (factory_mode)
-		goto free_chg;	/* prevent SMPL during SMD ARRAY shutdown */
+		goto done;	/* prevent SMPL during SMD ARRAY shutdown */
 #endif
 	if (charger->i2c) {
 		u8 reg_data;
@@ -4398,39 +4575,8 @@ static void max77729_charger_shutdown(struct platform_device *pdev)
 	}
 
 #if defined(CONFIG_SEC_FACTORY)
-free_chg:
+done:
 #endif
-	if (charger->irq_aicl_requested) {
-		free_irq(charger->irq_aicl, charger);
-		charger->irq_aicl_requested = false;
-	}
-	if (charger->irq_chgin)
-		free_irq(charger->irq_chgin, charger);
-	if (charger->irq_bypass)
-		free_irq(charger->irq_bypass, charger);
-	if (charger->irq_batp)
-		free_irq(charger->irq_batp, charger);
-#if defined(CONFIG_MAX77729_CHECK_B2SOVRC)
-	if (charger->irq_bat)
-		free_irq(charger->irq_bat, charger);
-#endif
-	/* if (charger->irq_sysovlo) */
-		/* free_irq(charger->irq_sysovlo, charger); */
-	/* if (charger->pdata->chg_irq) */
-		/* free_irq(charger->pdata->chg_irq, charger); */
-
-	/* if (charger->pdata->chg_irq) */
-		/* cancel_delayed_work(&charger->isr_work); */
-
-	cancel_delayed_work(&charger->adapter_change_work);
-	cancel_delayed_work(&charger->period_work);
-	cancel_delayed_work(&charger->batt_notify_work);
-	cancel_delayed_work(&charger->notify_work);
-	cancel_delayed_work(&charger->aicl_work);
-	cancel_delayed_work(&charger->chgin_work);
-	cancel_delayed_work(&charger->redet_work);
-	charger->batt_notify_count = 0;
-
 	pr_info("%s: --\n", __func__);
 }
 

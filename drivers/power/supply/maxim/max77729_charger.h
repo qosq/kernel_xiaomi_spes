@@ -390,6 +390,7 @@ struct max77729_charger_data {
 
 	struct power_supply	*psy_chg;
 	struct power_supply	*psy_otg;
+	struct dentry		*debugfs_entry;
 
 	struct workqueue_struct *wqueue;
 	struct delayed_work	redet_work;
@@ -423,11 +424,15 @@ struct max77729_charger_data {
 	int		fsw_now;
 
 	int		irq_bypass;
+	bool		irq_bypass_requested;
 	int		irq_batp;
+	bool		irq_batp_requested;
 #if defined(CONFIG_MAX77729_CHECK_B2SOVRC)
 	int		irq_bat;
+	bool		irq_bat_requested;
 #endif
 	int		irq_chgin;
+	bool		irq_chgin_requested;
 	int		irq_aicl;
 	int		irq_aicl_enabled;
 	bool		irq_aicl_requested;
@@ -439,6 +444,8 @@ struct max77729_charger_data {
 	int		jig_gpio;
 
 	int irq_sysovlo;
+	bool irq_sysovlo_requested;
+	bool irq_sysovlo_wake;
 
 	bool otg_on;
 	bool uno_on;

@@ -60,7 +60,7 @@ ssize_t max77729_fg_store_attrs(struct device *dev,
 
 #define MAX77729_FG_ATTR(_name)				\
 {							\
-	.attr = {.name = #_name, .mode = 0660},	\
+	.attr = {.name = #_name, .mode = 0600},	\
 	.show = max77729_fg_show_attrs,			\
 	.store = max77729_fg_store_attrs,			\
 }
@@ -261,6 +261,8 @@ struct max77729_fuelgauge_data {
 	u8 reg_data[2];
 
 	int fg_irq;
+	bool fg_irq_requested;
+	bool jig_irq_requested;
 
 	int raw_capacity;
 	int current_now;
