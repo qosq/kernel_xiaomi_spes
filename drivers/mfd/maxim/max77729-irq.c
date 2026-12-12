@@ -396,7 +396,7 @@ int max77729_irq_init(struct max77729_dev *max77729)
 	if (ret) {
 		dev_err(max77729->dev, "%s: failed requesting gpio %d (%d)\n",
 			__func__, max77729->irq_gpio, ret);
-		return ret;
+		goto err_irqlock;
 	}
 
 
@@ -442,7 +442,7 @@ int max77729_irq_init(struct max77729_dev *max77729)
 			  &i2c_data);
 	if (ret) {
 		pr_err("%s:%s fail to read muic reg\n", MFD_DEV_NAME, __func__);
-		return ret;
+		goto err_irqlock;
 	}
 	i2c_data |= 0xF;	/* mask muic interrupt */
 
@@ -457,7 +457,7 @@ int max77729_irq_init(struct max77729_dev *max77729)
 	if (ret) {
 		dev_err(max77729->dev, "Failed to request IRQ %d: %d\n",
 			max77729->irq, ret);
-		return ret;
+		goto err_irqlock;
 	}
 	max77729->irq_requested = true;
 
@@ -469,7 +469,7 @@ int max77729_irq_init(struct max77729_dev *max77729)
 		pr_err("%s:%s fail to read muic reg\n", MFD_DEV_NAME, __func__);
 		free_irq(max77729->irq, max77729);
 		max77729->irq_requested = false;
-		return ret;
+		goto err_irqlock;
 	}
 
 	i2c_data &= ~(MAX77729_IRQSRC_CHG);	/* Unmask charger interrupt */
@@ -484,6 +484,10 @@ int max77729_irq_init(struct max77729_dev *max77729)
 			/* MFD_DEV_NAME, __func__, i2c_data); */
 
 	return 0;
+
+err_irqlock:
+	mutex_destroy(&max77729->irqlock);
+	return ret;
 }
 
 void max77729_irq_exit(struct max77729_dev *max77729)

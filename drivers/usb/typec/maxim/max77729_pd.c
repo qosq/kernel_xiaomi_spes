@@ -216,8 +216,9 @@ void max77729_response_apdo_request(struct max77729_usbc_platform_data *usbc_dat
 		unsigned char *data)
 {
 	u8 result = data[1];
-	u8 status[5];
+	u8 status[5] = { 0 };
 	u8 vbvolt;
+	int ret;
 
 	pr_debug("%s: %s (0x%02X)\n", __func__, result ? "Error," : "Sent,", result);
 
@@ -250,7 +251,11 @@ void max77729_response_apdo_request(struct max77729_usbc_platform_data *usbc_dat
 		break;
 	}
 
-	max77729_bulk_read(usbc_data->muic, MAX77729_USBC_REG_USBC_STATUS1, 5, status);
+	ret = max77729_bulk_read(usbc_data->muic, MAX77729_USBC_REG_USBC_STATUS1, 5, status);
+	if (ret < 0) {
+		pr_err("%s: Failed to read USBC status (%d)\n", __func__, ret);
+		return;
+	}
 	vbvolt = (status[2] & BIT_VBUSDet) >> BC_STATUS_VBUSDET_SHIFT;
 	if (vbvolt != 0x01)
 		pr_debug("%s: Error, VBUS isn't above 5V(0x%02X)\n", __func__, vbvolt);
@@ -535,47 +540,89 @@ void max77729_pdo_list(struct max77729_usbc_platform_data *usbc_data, unsigned c
 	u8 temp = 0x00;
 	int i;
 	bool do_power_nego = false;
+	U_SEC_PDO_OBJECT pdo_obj;
+	POWER_LIST *pPower_list;
+	POWER_LIST prev_power_list;
+
 	pd_data->pd_noti.event = PDIC_NOTIFY_EVENT_PD_SINK;
 
 	temp = (data[1] >> 5);
 
-	if (temp > MAX_PDO_NUM) {
+	if (temp > 7) {
 		pr_info("%s : update available_pdo_num[%d -> %d]",
-			__func__, temp, MAX_PDO_NUM);
-		temp = MAX_PDO_NUM;
+			__func__, temp, 7);
+		temp = 7;
 	}
 
-	pd_data->pd_noti.sink_status.available_pdo_num = temp;
+	if (!pd_data->pd_noti.sink_status.available_pdo_num)
+		do_power_nego = true;
+
+	pd_data->pd_noti.sink_status.has_apdo = false;
+
 	pr_info("%s : Temp[0x%02x] Data[0x%02x] available_pdo_num[%d]\n",
-		__func__, temp, data[1], pd_data->pd_noti.sink_status.available_pdo_num);
+		__func__, temp, data[1], temp);
 
 	for (i = 0; i < temp; i++) {
-		u32 pdo_temp;
-		int max_current = 0, max_voltage = 0;
+		pPower_list = &pd_data->pd_noti.sink_status.power_list[i + 1];
+		if (!do_power_nego)
+			prev_power_list = *pPower_list;
 
-		pdo_temp = (data[2 + (i * 4)]
+		pdo_obj.data = (data[2 + (i * 4)]
 			| (data[3 + (i * 4)] << 8)
 			| (data[4 + (i * 4)] << 16)
 			| (data[5 + (i * 4)] << 24));
 
-		pr_info("%s : PDO[%d] = 0x%x\n", __func__, i, pdo_temp);
+		pr_info("%s : PDO[%d] = 0x%x\n", __func__, i, pdo_obj.data);
 
-		max_current = (0x3FF & pdo_temp);
-		max_voltage = (0x3FF & (pdo_temp >> 10));
+		switch (pdo_obj.BITS_supply.type) {
+		case PDO_TYPE_FIXED:
+			pPower_list->apdo = false;
+			pPower_list->max_voltage = pdo_obj.BITS_pdo_fixed.voltage * UNIT_FOR_VOLTAGE;
+			pPower_list->min_voltage = 0;
+			pPower_list->max_current = pdo_obj.BITS_pdo_fixed.max_current * UNIT_FOR_CURRENT;
+			pPower_list->comm_capable = pdo_obj.BITS_pdo_fixed.usb_communications_capable;
+			pPower_list->suspend = pdo_obj.BITS_pdo_fixed.usb_suspend_supported;
+			pPower_list->accept = (pPower_list->max_voltage <= AVAILABLE_VOLTAGE);
+			break;
+		case PDO_TYPE_APDO:
+			pd_data->pd_noti.sink_status.has_apdo = true;
+			pPower_list->apdo = true;
+			pPower_list->max_voltage = pdo_obj.BITS_pdo_programmable.max_voltage * UNIT_FOR_APDO_VOLTAGE;
+			pPower_list->min_voltage = pdo_obj.BITS_pdo_programmable.min_voltage * UNIT_FOR_APDO_VOLTAGE;
+			pPower_list->max_current = pdo_obj.BITS_pdo_programmable.max_current * UNIT_FOR_APDO_CURRENT;
+			pPower_list->comm_capable = 0;
+			pPower_list->suspend = 0;
+			pPower_list->accept = true;
+			break;
+		case PDO_TYPE_BATTERY:
+		case PDO_TYPE_VARIABLE:
+		default:
+			memset(pPower_list, 0, sizeof(*pPower_list));
+			break;
+		}
 
-		if (!(do_power_nego) &&
-			(pd_data->pd_noti.sink_status.power_list[i + 1].max_current != max_current * UNIT_FOR_CURRENT ||
-			pd_data->pd_noti.sink_status.power_list[i + 1].max_voltage != max_voltage * UNIT_FOR_VOLTAGE))
+		if (!do_power_nego &&
+		    (pPower_list->max_current != prev_power_list.max_current ||
+		     pPower_list->max_voltage != prev_power_list.max_voltage ||
+		     pPower_list->min_voltage != prev_power_list.min_voltage ||
+		     pPower_list->apdo != prev_power_list.apdo ||
+		     pPower_list->accept != prev_power_list.accept))
 			do_power_nego = true;
 
-		pd_data->pd_noti.sink_status.power_list[i + 1].max_current = max_current * UNIT_FOR_CURRENT;
-		pd_data->pd_noti.sink_status.power_list[i + 1].max_voltage = max_voltage * UNIT_FOR_VOLTAGE;
-
 		pr_info("%s : PDO_Num[%d] MAX_CURR(%d) MAX_VOLT(%d), AVAILABLE_PDO_Num(%d)\n", __func__,
-				i, pd_data->pd_noti.sink_status.power_list[i + 1].max_current,
-				pd_data->pd_noti.sink_status.power_list[i + 1].max_voltage,
-				pd_data->pd_noti.sink_status.available_pdo_num);
+				i, pPower_list->max_current,
+				pPower_list->max_voltage,
+				temp);
 	}
+
+	for (i = temp + 1; i <= MAX_PDO_NUM; i++)
+		memset(&pd_data->pd_noti.sink_status.power_list[i], 0,
+		       sizeof(pd_data->pd_noti.sink_status.power_list[i]));
+
+	if (!do_power_nego && pd_data->pd_noti.sink_status.available_pdo_num != temp)
+		do_power_nego = true;
+
+	pd_data->pd_noti.sink_status.available_pdo_num = temp;
 
 	if (usbc_data->pd_data->pdo_list && do_power_nego) {
 		pr_info("%s : PDO list is changed, so power negotiation is need\n",
@@ -599,7 +646,7 @@ void max77729_current_pdo(struct max77729_usbc_platform_data *usbc_data, unsigne
 {
 	struct max77729_pd_data *pd_data = usbc_data->pd_data;
 	u8 sel_pdo_pos = 0x00, num_of_pdo = 0x00;
-	int i, available_pdo_num = 0;
+	int i;
 	bool do_power_nego = false;
 	U_SEC_PDO_OBJECT pdo_obj;
 	POWER_LIST* pPower_list;
@@ -612,16 +659,16 @@ void max77729_current_pdo(struct max77729_usbc_platform_data *usbc_data, unsigne
 	pd_data->pd_noti.sink_status.current_pdo_num = sel_pdo_pos;
 
 	num_of_pdo = (data[1] & 0x07);
-	if (num_of_pdo > MAX_PDO_NUM) {
+	if (num_of_pdo > 7) {
 		pr_info("%s : update available_pdo_num[%d -> %d]",
-			__func__, num_of_pdo, MAX_PDO_NUM);
-		num_of_pdo = MAX_PDO_NUM;
+			__func__, num_of_pdo, 7);
+		num_of_pdo = 7;
 	}
 
 	pd_data->pd_noti.sink_status.has_apdo = false;
 
 	for (i = 0; i < num_of_pdo; ++i) {
-		pPower_list = &pd_data->pd_noti.sink_status.power_list[available_pdo_num + 1];
+		pPower_list = &pd_data->pd_noti.sink_status.power_list[i + 1];
 
 		pdo_obj.data = (data[2 + (i * 4)]
 			| (data[3 + (i * 4)] << 8)
@@ -629,7 +676,7 @@ void max77729_current_pdo(struct max77729_usbc_platform_data *usbc_data, unsigne
 			| (data[5 + (i * 4)] << 24));
 
 		if (!do_power_nego)
-			prev_power_list = pd_data->pd_noti.sink_status.power_list[available_pdo_num + 1];
+			prev_power_list = *pPower_list;
 
 		switch (pdo_obj.BITS_supply.type) {
 		case PDO_TYPE_FIXED:
@@ -643,35 +690,41 @@ void max77729_current_pdo(struct max77729_usbc_platform_data *usbc_data, unsigne
 				pPower_list->accept = false;
 			else
 				pPower_list->accept = true;
-			available_pdo_num++;
  			break;
 		case PDO_TYPE_APDO:
 			pd_data->pd_noti.sink_status.has_apdo = true;
-			available_pdo_num++;
 			pPower_list->apdo = true;
 			pPower_list->max_voltage = pdo_obj.BITS_pdo_programmable.max_voltage * UNIT_FOR_APDO_VOLTAGE;
 			pPower_list->min_voltage = pdo_obj.BITS_pdo_programmable.min_voltage * UNIT_FOR_APDO_VOLTAGE;
 			pPower_list->max_current = pdo_obj.BITS_pdo_programmable.max_current * UNIT_FOR_APDO_CURRENT;
+			pPower_list->comm_capable = 0;
+			pPower_list->suspend = 0;
 			pPower_list->accept = true;
 			break;
 		case PDO_TYPE_BATTERY:
 		case PDO_TYPE_VARIABLE:
 		default:
+			memset(pPower_list, 0, sizeof(*pPower_list));
 			break;
 		}
 
-		if (!(do_power_nego) &&
-			(pPower_list->max_current != prev_power_list.max_current ||
-			pPower_list->max_voltage != prev_power_list.max_voltage ||
-			pPower_list->min_voltage != prev_power_list.min_voltage))
+		if (!do_power_nego &&
+		    (pPower_list->max_current != prev_power_list.max_current ||
+		     pPower_list->max_voltage != prev_power_list.max_voltage ||
+		     pPower_list->min_voltage != prev_power_list.min_voltage ||
+		     pPower_list->apdo != prev_power_list.apdo ||
+		     pPower_list->accept != prev_power_list.accept))
 			do_power_nego = true;
 	}
 
+	for (i = num_of_pdo + 1; i <= MAX_PDO_NUM; ++i)
+		memset(&pd_data->pd_noti.sink_status.power_list[i], 0,
+		       sizeof(pd_data->pd_noti.sink_status.power_list[i]));
 
-	if (!do_power_nego && (pd_data->pd_noti.sink_status.available_pdo_num != available_pdo_num))
+	if (!do_power_nego && (pd_data->pd_noti.sink_status.available_pdo_num != num_of_pdo))
 		do_power_nego = true;
 
-	pd_data->pd_noti.sink_status.available_pdo_num = available_pdo_num;
+	pd_data->pd_noti.sink_status.available_pdo_num = num_of_pdo;
 	pr_info("%s : current_pdo_num(%d), available_pdo_num(%d/%d), comm(%d), suspend(%d)\n", __func__,
 		pd_data->pd_noti.sink_status.current_pdo_num,
 		pd_data->pd_noti.sink_status.available_pdo_num, num_of_pdo,

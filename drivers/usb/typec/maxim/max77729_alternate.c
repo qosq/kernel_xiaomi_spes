@@ -892,8 +892,7 @@ void max77729_set_enable_alternate_mode(int mode)
 						max77729_vdm_process_set_identity_req(usbpd_data);
 						msg_maxim("[ON BOOTING TIME] SEND THE PACKET (DEX HUB)  ");
 					}
-					max77729_write_reg(usbpd_data->muic, REG_VDM_INT_M, 0xF0);
-					max77729_write_reg(usbpd_data->muic, REG_PD_INT_M, 0x0);
+					max77729_irq_sync_masks(usbpd_data->max77729);
 					max77729_read_reg(usbpd_data->muic, MAX77729_USBC_REG_PD_INT_M, &status[9]);
 					max77729_read_reg(usbpd_data->muic, MAX77729_USBC_REG_VDM_INT_M, &status[10]);
 					msg_maxim("UIC_INT_M:0x%x, CC_INT_M:0x%x, PD_INT_M:0x%x, VDM_INT_M:0x%x",
