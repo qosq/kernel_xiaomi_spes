@@ -230,16 +230,17 @@ static int onewire_gpio_pinctrl_init(struct onewire_gpio_data *onewire_data)
 
 	onewire_data->ow_gpio_pinctrl = devm_pinctrl_get(&onewire_data->pdev->dev);
 	if (IS_ERR_OR_NULL(onewire_data->ow_gpio_pinctrl)) {
-		retval = PTR_ERR(onewire_data->ow_gpio_pinctrl);
+		retval = PTR_ERR_OR_ZERO(onewire_data->ow_gpio_pinctrl) ?: -ENODEV;
 		ow_err("Target does not use pinctrl %d\n", retval);
-		goto ow_gpio_err_pinctrl_get;
+		onewire_data->ow_gpio_pinctrl = NULL;
+		return retval;
 	}
 
 	onewire_data->pinctrl_state_active
 		= pinctrl_lookup_state(onewire_data->ow_gpio_pinctrl,
 					"onewire_active");
 	if (IS_ERR_OR_NULL(onewire_data->pinctrl_state_active)) {
-		retval = PTR_ERR(onewire_data->pinctrl_state_active);
+		retval = PTR_ERR_OR_ZERO(onewire_data->pinctrl_state_active) ?: -ENODEV;
 		ow_err("Can not lookup onewire_active pinstate %d\n", retval);
 		goto ow_gpio_err_pinctrl_lookup;
 	}
@@ -248,15 +249,13 @@ static int onewire_gpio_pinctrl_init(struct onewire_gpio_data *onewire_data)
 		= pinctrl_lookup_state(onewire_data->ow_gpio_pinctrl,
 					"onewire_sleep");
 	if (IS_ERR_OR_NULL(onewire_data->pinctrl_state_sleep)) {
-		retval = PTR_ERR(onewire_data->pinctrl_state_sleep);
+		retval = PTR_ERR_OR_ZERO(onewire_data->pinctrl_state_sleep) ?: -ENODEV;
 		ow_err("Can not lookup onewire_sleep  pinstate %d\n", retval);
 		goto ow_gpio_err_pinctrl_lookup;
 	}
 
 	return 0;
 
-ow_gpio_err_pinctrl_get:
-	devm_pinctrl_put(onewire_data->ow_gpio_pinctrl);
 ow_gpio_err_pinctrl_lookup:
 	onewire_data->ow_gpio_pinctrl = NULL;
 
@@ -270,6 +269,9 @@ struct device_attribute *attr, char *buf)
 	int status;
 	struct onewire_gpio_data *onewire_data = dev_get_drvdata(dev);
 
+	if (!onewire_data || !gpio_is_valid(onewire_data->ow_gpio))
+		return -ENODEV;
+
 	status = gpio_get_value(onewire_data->ow_gpio);
 
 	return scnprintf(buf, PAGE_SIZE, "%d", status);
@@ -281,24 +283,37 @@ struct device_attribute *attr,
 const char *buf, size_t count)
 {
 	unsigned char result = 0x01;
-	int buf_int;
+	int buf_int, ret;
 	unsigned char i;
 	unsigned char RomID[8] = {0};
+	unsigned long flags;
 
-	if (sscanf(buf, "%1u", &buf_int) != 1)
-		return -EINVAL;
+	if (!READ_ONCE(g_onewire_data))
+		return -ENODEV;
+
+	ret = kstrtoint(buf, 10, &buf_int);
+	if (ret)
+		return ret;
 
 	if (buf_int == 0) {
+		raw_spin_lock_irqsave(&g_onewire_data->lock, flags);
 		ONE_WIRE_OUT_LOW;
+		raw_spin_unlock_irqrestore(&g_onewire_data->lock, flags);
 		ow_log("gpio : OUT 0");
 	} else if (buf_int == 1) {
+		raw_spin_lock_irqsave(&g_onewire_data->lock, flags);
 		ONE_WIRE_OUT_HIGH;
+		raw_spin_unlock_irqrestore(&g_onewire_data->lock, flags);
 		ow_log("gpio : OUT 1");
 	} else if (buf_int == 2) {
+		raw_spin_lock_irqsave(&g_onewire_data->lock, flags);
 		ONE_WIRE_CONFIG_OUT;
+		raw_spin_unlock_irqrestore(&g_onewire_data->lock, flags);
 		ow_log("gpio : OUT");
 	} else if (buf_int == 3) {
+		raw_spin_lock_irqsave(&g_onewire_data->lock, flags);
 		ONE_WIRE_CONFIG_IN;
+		raw_spin_unlock_irqrestore(&g_onewire_data->lock, flags);
 		ow_log("gpio : IN");
 	} else if (buf_int == 4) {
 		result = ow_reset();
@@ -307,10 +322,15 @@ const char *buf, size_t count)
 		else
 			ow_log("ow_reset: device exist.result = %02x", result);
 	} else if (buf_int == 5) {
+		raw_spin_lock_irqsave(&g_onewire_data->lock, flags);
 		result = read_bit();
+		raw_spin_unlock_irqrestore(&g_onewire_data->lock, flags);
 		ow_log("read_bit: %02x", result);
 	} else if (buf_int == 6) {
+		raw_spin_lock_irqsave(&g_onewire_data->lock, flags);
+		ONE_WIRE_CONFIG_OUT;
 		write_bit(0x01);
+		raw_spin_unlock_irqrestore(&g_onewire_data->lock, flags);
 		ow_log("write_bit 0");
 	} else if (buf_int == 7) {
 		result = ow_reset();
@@ -327,6 +347,7 @@ const char *buf, size_t count)
 
 		ow_log("RomID = %02x%02x%02x%02x%02x%02x%02x%02x\n", RomID[0], RomID[1], RomID[2], RomID[3], RomID[4], RomID[5], RomID[6], RomID[7]);
 	} else if (buf_int == 8) {
+		raw_spin_lock_irqsave(&g_onewire_data->lock, flags);
 		ONE_WIRE_CONFIG_OUT;
 		ONE_WIRE_OUT_HIGH;
 		ONE_WIRE_OUT_LOW;
@@ -382,12 +403,15 @@ const char *buf, size_t count)
 		udelay(5);
 		ONE_WIRE_OUT_LOW;
 		udelay(5);
+		raw_spin_unlock_irqrestore(&g_onewire_data->lock, flags);
+	} else {
+		return -EINVAL;
 	}
 
 	return count;
 }
 
-static DEVICE_ATTR(ow_gpio, S_IRUGO | S_IWUSR | S_IWGRP,
+static DEVICE_ATTR(ow_gpio, 0600,
 		onewire_gpio_ow_gpio_status_read,
 		onewire_gpio_ow_gpio_store);
 
@@ -473,6 +497,8 @@ static int onewire_gpio_probe(struct platform_device *pdev)
 	onewire_data->dev = device_create(onewire_class,
 		pdev->dev.parent->parent, onewire_major, onewire_data, "onewirectrl");
 	if (IS_ERR(onewire_data->dev)) {
+		retval = PTR_ERR(onewire_data->dev);
+		onewire_data->dev = NULL;
 		ow_err("Failed to create interface device\n");
 		goto onewire_interface_dev_create_err;
 	}
@@ -495,17 +521,18 @@ static int onewire_gpio_probe(struct platform_device *pdev)
 
 	return 0;
 onewire_syfs_create_link_err:
-	if (gpio_is_valid(onewire_data->ow_gpio))
-		sysfs_remove_file(&pdev->dev.kobj, &dev_attr_ow_gpio.attr);
+	sysfs_remove_file(&onewire_data->dev->kobj, &dev_attr_ow_gpio.attr);
 onewire_sysfs_ow_gpio_err:
 	device_destroy(onewire_class, onewire_major);
+	onewire_data->dev = NULL;
 onewire_interface_dev_create_err:
 	if (gpio_is_valid(onewire_data->ow_gpio))
 		gpio_free(onewire_data->ow_gpio);
 onewire_ow_gpio_err:
 onewire_pinctrl_err:
 onewire_parse_dt_err:
-	kfree(onewire_data);
+	WRITE_ONCE(g_onewire_data, NULL);
+	platform_set_drvdata(pdev, NULL);
 	return retval;
 }
 
@@ -513,11 +540,19 @@ static int onewire_gpio_remove(struct platform_device *pdev)
 {
 	struct onewire_gpio_data *onewire_data = platform_get_drvdata(pdev);
 
-	if (gpio_is_valid(onewire_data->ow_gpio)) {
-		sysfs_remove_file(&pdev->dev.kobj, &dev_attr_ow_gpio.attr);
-		gpio_free(onewire_data->ow_gpio);
+	if (!onewire_data)
+		return 0;
+
+	if (onewire_data->dev) {
+		sysfs_remove_link(&onewire_data->dev->kobj, "pltdev");
+		sysfs_remove_file(&onewire_data->dev->kobj, &dev_attr_ow_gpio.attr);
+		device_destroy(onewire_class, onewire_major);
+		onewire_data->dev = NULL;
 	}
-	kfree(onewire_data);
+	if (gpio_is_valid(onewire_data->ow_gpio))
+		gpio_free(onewire_data->ow_gpio);
+	WRITE_ONCE(g_onewire_data, NULL);
+	platform_set_drvdata(pdev, NULL);
 
 	return 0;
 }

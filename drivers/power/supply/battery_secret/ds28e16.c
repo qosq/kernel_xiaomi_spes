@@ -7,6 +7,7 @@
  */
 #define pr_fmt(fmt)	"[ds28e16] %s: " fmt, __func__
 
+#include <crypto/algapi.h>
 #include <linux/slab.h> /* kfree() */
 #include <linux/module.h>
 #include <linux/err.h>
@@ -111,17 +112,14 @@ unsigned char crc_low_first(unsigned char *ptr, unsigned char len)
 
 short Read_RomID(unsigned char *RomID)
 {
+	unsigned char tmp[8];
 	unsigned char i;
 	unsigned char crc = 0x00;
 
-	ds_dbg("getian--RomID = %02x,%02x,%02x,%02x,%02x,%02x,%02x,%02x\n",
-	RomID[0], RomID[1], RomID[2], RomID[3],
-	RomID[4], RomID[5], RomID[6], RomID[7]);
-	ds_dbg("getian--mi_romid = %02x,%02x,%02x,%02x,%02x,%02x,%02x,%02x\n",
-	mi_romid[0], mi_romid[1], mi_romid[2], mi_romid[3],
-	mi_romid[4], mi_romid[5], mi_romid[6], mi_romid[7]);
-	if ((flag_mi_romid == 2)&&(mi_romid[0]!=0x1f)) {                          //  2021_12_1 Updated
+	mutex_lock(&ds_cmd_lock);
+	if ((flag_mi_romid == 2) && (mi_romid[0] != 0x1f)) {                          //  2021_12_1 Updated
 		memcpy(RomID, mi_romid, 8);
+		mutex_unlock(&ds_cmd_lock);
 		ds_log("getian---Read_RomID00\n");
 		return DS_TRUE;
 	}
@@ -130,6 +128,7 @@ short Read_RomID(unsigned char *RomID)
 		ds_err("Failed to reset ds28e16!\n");
 		ow_reset();
 		Software_Reset();                                                 //2022/4/22
+		mutex_unlock(&ds_cmd_lock);
 		//ds_info("DS28E16_software_reset success from read rom id !\n");
 		//ds_log("getian---Read_RomID11\n");
 		return ERROR_NO_DEVICE;
@@ -139,32 +138,25 @@ short Read_RomID(unsigned char *RomID)
 	write_byte(CMD_READ_ROM);
 	udelay(10);
 	for (i = 0; i < 8; i++)
-		RomID[i] = read_byte();
+		tmp[i] = read_byte();
 
-	ds_dbg("RomID = %02x,%02x,%02x,%02x,%02x,%02x,%02x,%02x\n",
-	RomID[0], RomID[1], RomID[2], RomID[3],
-	RomID[4], RomID[5], RomID[6], RomID[7]);
-
-	crc = crc_low_first(RomID, 7);
+	crc = crc_low_first(tmp, 7);
 	ds_dbg("crc_low_first = %02x\n", crc);
 
-	if (crc == RomID[7]) {
-		memcpy(mi_romid, RomID, 8);
+	if (crc == tmp[7]) {
+		memcpy(mi_romid, tmp, 8);
+		memcpy(RomID, tmp, 8);
 		if ((mi_romid[0] == FAMILY_CODE) && (mi_romid[6] == CUSTOM_ID_MSB) && ((mi_romid[5] & 0xf0) == CUSTOM_ID_LSB))
 			flag_mi_romid = 2;
 		else
 			flag_mi_romid = 1;
 
-		ds_dbg("getian--RomID = %02x,%02x,%02x,%02x,%02x,%02x,%02x,%02x\n",
-		RomID[0], RomID[1], RomID[2], RomID[3],
-		RomID[4], RomID[5], RomID[6], RomID[7]);
-		ds_dbg("getian--mi_romid = %02x,%02x,%02x,%02x,%02x,%02x,%02x,%02x\n",
-		mi_romid[0], mi_romid[1], mi_romid[2], mi_romid[3],
-		mi_romid[4], mi_romid[5], mi_romid[6], mi_romid[7]);
+		mutex_unlock(&ds_cmd_lock);
 		ds_log("getian---Read_RomID22\n");
 		return DS_TRUE;
 	} else {
 		ow_reset();
+		mutex_unlock(&ds_cmd_lock);
 		ds_log("getian---Read_RomID33\n");
 		return DS_FALSE;
 	}
@@ -298,24 +290,21 @@ unsigned char *read_buf, int *read_len, int write_len)
 int DS28E16_cmd_readStatus(unsigned char *data)
 {
 	unsigned char write_buf[255];
-	unsigned char read_buf[255];
+	unsigned char read_buf[255] = { 0 };
 	int write_len = 0;
 	int len_byte = 1;
 	int read_len = 7;
 
-	ds_dbg("getian--data = %02x,%02x,%02x,%02x,%02x,%02x,%02x,%02x\n",
-	data[0], data[1], data[2], data[3],
-	data[4], data[5], data[6], data[7]);
-	ds_dbg("getian--mi_status = %02x,%02x,%02x,%02x,%02x,%02x,%02x,%02x\n",
-	mi_status[0], mi_status[1], mi_status[2], mi_status[3],
-	mi_status[4], mi_status[5], mi_status[6], mi_status[7]);
+	mutex_lock(&ds_cmd_lock);
 	if (flag_mi_status) {
 		memcpy(data, mi_status, 8);
+		mutex_unlock(&ds_cmd_lock);
 		ds_log("getian---DS28E16_cmd_readStatus00\n");
 		return DS_TRUE;
 	}
 
 	last_result_byte = RESULT_FAIL_NONE;
+	mutex_unlock(&ds_cmd_lock);
 	/*
 	?<Start, device address write>
 	?TX: Read Page Protection command
@@ -335,17 +324,15 @@ int DS28E16_cmd_readStatus(unsigned char *data)
 	if (DS28E16_standard_cmd_flow(write_buf, DELAY_DS28E16_EE_READ*tm,
 		read_buf, &read_len, write_len)) {
 		if (read_buf[0] == RESULT_SUCCESS) {
+			memcpy(data, &read_buf[1], 6);
+			data[6] = 0;
+			data[7] = 0;
+			mutex_lock(&ds_cmd_lock);
 			last_result_byte = read_buf[0];
-			memcpy(data, &read_buf[1], 8);
 			flag_mi_status = 1;
 			memcpy(mi_status, data, 8);
 			MANID[0] = data[4];
-			ds_dbg("getian--data = %02x,%02x,%02x,%02x,%02x,%02x,%02x,%02x\n",
-			data[0], data[1], data[2], data[3],
-			data[4], data[5], data[6], data[7]);
-			ds_dbg("getian--mi_status = %02x,%02x,%02x,%02x,%02x,%02x,%02x,%02x\n",
-			mi_status[0], mi_status[1], mi_status[2], mi_status[3],
-			mi_status[4], mi_status[5], mi_status[6], mi_status[7]);
+			mutex_unlock(&ds_cmd_lock);
 			ds_log("getian---DS28E16_cmd_readStatus11\n");
 			return DS_TRUE;
 		}
@@ -402,36 +389,47 @@ for(num=0;num<11;num++) {
 int DS28E16_cmd_readMemory(int pg, unsigned char *data)
 {
 	unsigned char write_buf[3];
-	unsigned char read_buf[255];
+	unsigned char read_buf[255] = { 0 };
 	int write_len = 0;
 	int read_len = 33;
 	int length_byte = 2;
-	unsigned char pagenum = (unsigned char)pg & 0x03;
+	unsigned char pagenum;
 
+	if (pg < 0 || pg >= MAX_PAGENUM)
+		return DS_FALSE;
+
+	pagenum = (unsigned char)pg & 0x03;
+
+	mutex_lock(&ds_cmd_lock);
 	switch (pagenum) {
 	case 0x00:
 		if (flag_mi_page0_data) {
 			memcpy(data, mi_page0_data, 16);
+			mutex_unlock(&ds_cmd_lock);
 			return DS_TRUE;
 		}
 		break;
 	case 0x01:
 		if (flag_mi_page1_data) {
 			memcpy(data, mi_page1_data, 16);
+			mutex_unlock(&ds_cmd_lock);
 			return DS_TRUE;
 		}
 		break;
 	case 0x02:
 		if (flag_mi_counter) {
 			memcpy(data, mi_counter, 16);
+			mutex_unlock(&ds_cmd_lock);
 			return DS_TRUE;
 		}
 		break;
 	default:
+		mutex_unlock(&ds_cmd_lock);
 		return DS_FALSE;
 	}
 
 	last_result_byte = RESULT_FAIL_NONE;
+	mutex_unlock(&ds_cmd_lock);
 
 	/*
 	?<Start, device address write>
@@ -457,6 +455,7 @@ int DS28E16_cmd_readMemory(int pg, unsigned char *data)
 	if (DS28E16_standard_cmd_flow(write_buf, DELAY_DS28E16_EE_READ*tm,
 		read_buf, &read_len, write_len)) {
 		if (read_len == 33) {
+			mutex_lock(&ds_cmd_lock);
 			last_result_byte = read_buf[0];
 			if (read_buf[0] == RESULT_SUCCESS) {
 				memcpy(data, &read_buf[1], 16);
@@ -468,15 +467,18 @@ int DS28E16_cmd_readMemory(int pg, unsigned char *data)
 					flag_mi_page1_data = 1;
 					memcpy(mi_page1_data, data, 16);
 				}
+				mutex_unlock(&ds_cmd_lock);
 				return DS_TRUE;
 			} else {
 				if (read_buf[0] == 0x55 && pagenum == 2) {
 					memcpy(data, &read_buf[1], 16);
 					flag_mi_counter = 1;
 					memcpy(mi_counter, data, 16);
+					mutex_unlock(&ds_cmd_lock);
 					return DS_TRUE;
 				}
 			}
+			mutex_unlock(&ds_cmd_lock);
 		}
 	}
 
@@ -499,13 +501,20 @@ int DS28E16_cmd_readMemory(int pg, unsigned char *data)
 int DS28E16_cmd_writeMemory(int pg, unsigned char *data)
 {
 	unsigned char write_buf[255];
-	unsigned char read_buf[255];
+	unsigned char read_buf[255] = { 0 };
 	int write_len = 0;
 	int read_len = 1;
 	int len_byte = 18;
-	unsigned char pagenum = (unsigned char)pg & 0x03;
+	unsigned char pagenum;
 
+	if (pg < 0 || pg >= MAX_PAGENUM)
+		return DS_FALSE;
+
+	pagenum = (unsigned char)pg & 0x03;
+
+	mutex_lock(&ds_cmd_lock);
 	last_result_byte = RESULT_FAIL_NONE;
+	mutex_unlock(&ds_cmd_lock);
 	/*
 	?<Start, device address write>
 	?TX: Write Memory Command
@@ -529,6 +538,7 @@ int DS28E16_cmd_writeMemory(int pg, unsigned char *data)
 	if (DS28E16_standard_cmd_flow(write_buf, DELAY_DS28E16_EE_WRITE*tm,
 		read_buf, &read_len, write_len)) {
 		if (read_len == 1) {
+			mutex_lock(&ds_cmd_lock);
 			last_result_byte = read_buf[0];
 			if (read_buf[0] == RESULT_SUCCESS) {
 				if (pagenum == 0x00) {
@@ -543,8 +553,10 @@ int DS28E16_cmd_writeMemory(int pg, unsigned char *data)
 					flag_mi_counter = 0;
 					memset(mi_counter, 0x00, 16);
 				}
+				mutex_unlock(&ds_cmd_lock);
 				return DS_TRUE;
 			}
+			mutex_unlock(&ds_cmd_lock);
 		}
 	}
 
@@ -831,25 +843,27 @@ int AuthenticateDS28E16(int anon, int bdconst, int S_Secret_PageNum, int PageNum
 unsigned char *Challenge, unsigned char *Secret_Seeds, unsigned char *S_Secret)
 {
 	unsigned char PageData[32], MAC_Read_Value[32], CAL_MAC[32];
+	unsigned char romid[8];
 	unsigned char status_chip[16];
 	unsigned char MAC_Computer_Datainput[128];
-	int i = 0;
 	int msg_len = 0;
 	unsigned char flag = DS_FALSE;
 
 	//if (flag_mi_auth_result)
-	if (mi_auth_result == DS_TRUE)
-		return mi_auth_result;
+	if (READ_ONCE(mi_auth_result) == DS_TRUE)
+		return DS_TRUE;
 	//if (anon != ANONYMOUS)                                                             //2022_4_22 Update
        {
-		if (ds28el16_Read_RomID_retry(mi_romid) != DS_TRUE)                            //2021_12_1 Update
+		if (ds28el16_Read_RomID_retry(romid) != DS_TRUE)                            //2021_12_1 Update
 		{
 			ow_reset();
 			return ERROR_R_ROMID;
 		}
 
 		if (ds28el16_get_page_status_retry(status_chip) == DS_TRUE) {
+			mutex_lock(&ds_cmd_lock);
 			MANID[0] = status_chip[4];
+			mutex_unlock(&ds_cmd_lock);
 		} else {
 			ow_reset();
 			return ERROR_R_STATUS;
@@ -928,9 +942,9 @@ unsigned char *Challenge, unsigned char *Secret_Seeds, unsigned char *S_Secret)
 		return ERROR_R_PAGEDATA;
 	}
 
-	// insert mi_romid
+	// insert romid
 	if (anon != ANONYMOUS)
-		memcpy(MAC_Computer_Datainput, mi_romid, 8);
+		memcpy(MAC_Computer_Datainput, romid, 8);
 	else
 		memset(MAC_Computer_Datainput, 0xff, 8);
 	msg_len += 8;
@@ -998,22 +1012,21 @@ unsigned char *Challenge, unsigned char *Secret_Seeds, unsigned char *S_Secret)
 			CAL_MAC[24], CAL_MAC[25], CAL_MAC[26], CAL_MAC[27],
 			CAL_MAC[28], CAL_MAC[29], CAL_MAC[30], CAL_MAC[31]);
 
-	for (i = 0; i < 32; i++) {
-		if (CAL_MAC[i] != MAC_Read_Value[i])
-			break;
-	}
-
-	if (i != 32) {
+	if (crypto_memneq(CAL_MAC, MAC_Read_Value, 32)) {
+		mutex_lock(&ds_cmd_lock);
 		flag_mi_auth_result = 1;
-		mi_auth_result = ERROR_UNMATCH_MAC;
+		WRITE_ONCE(mi_auth_result, ERROR_UNMATCH_MAC);
 		// for debug
 		ds_dbg("hmac is not match. result=ERROR_UNMATCH_MAC\n");
 		flag_mi_page1_data = 0;
+		mutex_unlock(&ds_cmd_lock);
 		return ERROR_UNMATCH_MAC;
 	} else {
+		mutex_lock(&ds_cmd_lock);
 		flag_mi_auth_result = 1;
 		ds_dbg("hmac is match. result=DS_TRUE\n");
-		mi_auth_result = DS_TRUE;
+		WRITE_ONCE(mi_auth_result, DS_TRUE);
+		mutex_unlock(&ds_cmd_lock);
 		return DS_TRUE;
 	}
 }
@@ -1022,11 +1035,16 @@ unsigned char *Challenge, unsigned char *Secret_Seeds, unsigned char *S_Secret)
 // retry interface start //
 static int ds28el16_Read_RomID_retry(unsigned char *RomID)
 {
+	unsigned char romid0;
 	int i;
-	//unsigned char data[50];
 
-	for(i=0; (i< 5)&&((mi_romid[0]==0x1f)||(mi_romid[0]==0x00));i++)                //2021_12_1 Update
+	for (i = 0; i < 5; i++)                //2021_12_1 Update
 	{
+		mutex_lock(&ds_cmd_lock);
+		romid0 = mi_romid[0];
+		mutex_unlock(&ds_cmd_lock);
+		if (romid0 != 0x1f && romid0 != 0x00)
+			break;
 		ds_info("Virtual_cmd_readStatus Repeat %d...\n", i);
 		Virtual_cmd_readStatus();
 		Read_RomID(RomID);
@@ -1080,7 +1098,7 @@ static int ds28el16_get_page_data_retry(int page, unsigned char *data)
 {
 	int i;
 
-	if (page >= MAX_PAGENUM)
+	if (page < 0 || page >= MAX_PAGENUM)
 		return DS_FALSE;
 
 	for (i = 0; i < GET_USER_MEMORY_RETRY; i++) {
@@ -1121,7 +1139,7 @@ static int DS28E16_cmd_computeS_Secret_retry(int anon, int bdconst,
 {
 	int i;
 
-	if (pg >= MAX_PAGENUM)
+	if (pg < 0 || pg >= MAX_PAGENUM)
 		return DS_FALSE;
 
 	for (i = 0; i < GET_S_SECRET_RETRY; i++) {
@@ -1138,7 +1156,7 @@ static int DS28E16_cmd_computeReadPageAuthentication_retry(int anon, int pg,
 {
 	int i;
 
-	if (pg >= MAX_PAGENUM)
+	if (pg < 0 || pg >= MAX_PAGENUM)
 		return DS_FALSE;
 
 	for (i = 0; i < GET_MAC_RETRY; i++) {
@@ -1175,12 +1193,13 @@ static int verify_get_property(struct power_supply *psy, enum power_supply_prope
 					union power_supply_propval *val)
 {
 	int ret;
-	unsigned char buf[50];
+	unsigned char romid[8];
+	unsigned char buf[50] = { 0 };
 	struct ds28e16_data *data = power_supply_get_drvdata(psy);
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_VERIFY_MODEL_NAME:
-		ret = ds28el16_Read_RomID_retry(mi_romid);
+		ret = ds28el16_Read_RomID_retry(romid);
 		if (ret == DS_TRUE)
 			val->strval = "ds28e16";
 		else
@@ -1205,15 +1224,17 @@ static int verify_get_property(struct power_supply *psy, enum power_supply_prope
 		val->intval = pagenumber;
 		break;
 	case POWER_SUPPLY_PROP_ROMID:
-		ret = ds28el16_Read_RomID_retry(mi_romid);
-		memcpy(val->arrayval, mi_romid, 8);
+		ret = ds28el16_Read_RomID_retry(romid);
 		if (ret != DS_TRUE)
 			return -EAGAIN;
+		memcpy(val->arrayval, romid, 8);
 		break;
 	case POWER_SUPPLY_PROP_CHIP_OK:
 		ds_log("getian---POWER_SUPPLY_PROP_CHIP_OK\n");
-		ret = ds28el16_Read_RomID_retry(mi_romid);
-		if ((mi_romid[0] == FAMILY_CODE) && (mi_romid[6] == CUSTOM_ID_MSB) && ((mi_romid[5] & 0xf0) == CUSTOM_ID_LSB))
+		ret = ds28el16_Read_RomID_retry(romid);
+		if (ret == DS_TRUE && (romid[0] == FAMILY_CODE) &&
+		    (romid[6] == CUSTOM_ID_MSB) &&
+		    ((romid[5] & 0xf0) == CUSTOM_ID_LSB))
 			val->intval = true;
 		else
 			val->intval = false;
@@ -1221,27 +1242,28 @@ static int verify_get_property(struct power_supply *psy, enum power_supply_prope
 		break;
 	case POWER_SUPPLY_PROP_DS_STATUS:
 		ret = ds28el16_get_page_status_retry(buf);
-		memcpy(val->arrayval, buf, 8);
 		if (ret != DS_TRUE)
 			return -EAGAIN;
+		memset(val->arrayval, 0, 8);
+		memcpy(val->arrayval, buf, 6);
 		break;
 	case POWER_SUPPLY_PROP_PAGEDATA:
 		ret = ds28el16_get_page_data_retry(pagenumber, buf);
-		memcpy(val->arrayval, buf, 16);
 		if (ret != DS_TRUE)
 			return -EAGAIN;
+		memcpy(val->arrayval, buf, 16);
 		break;
 	case POWER_SUPPLY_PROP_PAGE0_DATA:
 		ret = ds28el16_get_page_data_retry(0, buf);
-		memcpy(val->arrayval, buf, 16);
 		if (ret != DS_TRUE)
 			return -EAGAIN;
+		memcpy(val->arrayval, buf, 16);
 		break;
 	case POWER_SUPPLY_PROP_PAGE1_DATA:
 		ret = ds28el16_get_page_data_retry(1, buf);
-		memcpy(val->arrayval, buf, 16);
 		if (ret != DS_TRUE)
 			return -EAGAIN;
+		memcpy(val->arrayval, buf, 16);
 		break;
 	default:
 		ds_err("unsupported property %d\n", psp);
@@ -1260,6 +1282,8 @@ static int verify_set_property(struct power_supply *psy,
 
 	switch (prop) {
 	case POWER_SUPPLY_PROP_PAGENUMBER:
+		if (val->intval < 0 || val->intval >= MAX_PAGENUM)
+			return -EINVAL;
 		pagenumber = val->intval;
 		break;
 /*
@@ -1330,12 +1354,15 @@ static int verify_psy_register(struct ds28e16_data *ds)
 	verify_psy_cfg.drv_data = ds;
 	verify_psy_cfg.of_node = ds->dev->of_node;
 	verify_psy_cfg.num_supplicants = 0;
-	ds->verify_psy = devm_power_supply_register(ds->dev,
-						&ds->verify_psy_d,
-						&verify_psy_cfg);
+	ds->verify_psy = power_supply_register(ds->dev,
+					       &ds->verify_psy_d,
+					       &verify_psy_cfg);
 	if (IS_ERR(ds->verify_psy)) {
+		int ret = PTR_ERR(ds->verify_psy);
+
+		ds->verify_psy = NULL;
 		ds_err("Failed to register verify_psy");
-		return PTR_ERR(ds->verify_psy);
+		return ret;
 	}
 
 	ds_log("%s power supply register successfully\n", ds->verify_psy_d.name);
@@ -1345,7 +1372,10 @@ static int verify_psy_register(struct ds28e16_data *ds)
 
 static void verify_psy_unregister(struct ds28e16_data *ds)
 {
-	power_supply_unregister(ds->verify_psy);
+	if (ds->verify_psy) {
+		power_supply_unregister(ds->verify_psy);
+		ds->verify_psy = NULL;
+	}
 }
 
 // parse dts
@@ -1402,9 +1432,10 @@ struct device_attribute *attr, char *buf)
 {
 	short status;
 	unsigned char RomID[10] = {0x00};
-	int i = 0; int count = 0;
+	unsigned int i = 0, tries = READ_ONCE(attr_trytimes);
+	int count = 0;
 
-	for (i = 0; i < attr_trytimes; i++) {
+	for (i = 0; i < tries; i++) {
 		status = ds28el16_Read_RomID_retry(RomID);
 
 		if (status == DS_TRUE) {
@@ -1442,8 +1473,10 @@ const char *buf, size_t count)
 
 	ds_dbg("new pagenumber = %d\n", buf_int);
 
-	if ((buf_int >= 0) && (buf_int <= 3))
-		pagenumber = buf_int;
+	if (buf_int < 0 || buf_int >= MAX_PAGENUM)
+		return -EINVAL;
+
+	pagenumber = buf_int;
 
 	return count;
 }
@@ -1453,9 +1486,10 @@ struct device_attribute *attr, char *buf)
 {
 	int result;
 	unsigned char pagedata[16] = {0x00};
-	int i = 0; int count = 0;
+	unsigned int i = 0, tries = READ_ONCE(attr_trytimes);
+	int count = 0;
 
-	for (i = 0; i < attr_trytimes; i++) {
+	for (i = 0; i < tries; i++) {
 		result = ds28el16_get_page_data_retry(pagenumber, pagedata);
 
 		if (result == DS_TRUE) {
@@ -1526,8 +1560,10 @@ const char *buf, size_t count)
 
 	ds_log("new trytimes = %d\n", buf_int);
 
-	if (buf_int > 0)
-		attr_trytimes = buf_int;
+	if (buf_int <= 0 || buf_int > 100)
+		return -EINVAL;
+
+	WRITE_ONCE(attr_trytimes, (unsigned int)buf_int);
 
 	return count;
 }
@@ -1673,10 +1709,11 @@ struct device_attribute *attr, char *buf)
 {
 	int result;
 	unsigned char status[16] = {0x00};
-	int i = 0; int count = 0;
+	unsigned int i = 0, tries = READ_ONCE(attr_trytimes);
+	int count = 0;
 
 
-	for (i = 0; i < attr_trytimes; i++) {
+	for (i = 0; i < tries; i++) {
 		result = ds28el16_get_page_status_retry(status);
 
 		if (result == DS_TRUE) {
@@ -1705,28 +1742,28 @@ static DEVICE_ATTR(ds_readstatus, S_IRUGO,
 		ds28e16_ds_readstatus_status_read, NULL);
 static DEVICE_ATTR(ds_romid, S_IRUGO,
 		ds28e16_ds_romid_status_read, NULL);
-static DEVICE_ATTR(ds_pagenumber, S_IRUGO | S_IWUSR | S_IWGRP,
+static DEVICE_ATTR(ds_pagenumber, 0600,
 		ds28e16_ds_pagenumber_status_read,
 		ds28e16_ds_pagenumber_store);
-static DEVICE_ATTR(ds_pagedata, S_IRUGO | S_IWUSR | S_IWGRP,
+static DEVICE_ATTR(ds_pagedata, 0600,
 		ds28e16_ds_pagedata_status_read,
 		ds28e16_ds_pagedata_store);
-static DEVICE_ATTR(ds_time, S_IRUGO | S_IWUSR | S_IWGRP,
+static DEVICE_ATTR(ds_time, 0600,
 		ds28e16_ds_time_status_read,
 		ds28e16_ds_time_store);
-static DEVICE_ATTR(ds_session_seed, S_IRUGO | S_IWUSR | S_IWGRP,
+static DEVICE_ATTR(ds_session_seed, 0600,
 		ds28e16_ds_session_seed_status_read,
 		ds28e16_ds_session_seed_store);
-static DEVICE_ATTR(ds_challenge, S_IRUGO | S_IWUSR | S_IWGRP,
+static DEVICE_ATTR(ds_challenge, 0600,
 		ds28e16_ds_challenge_status_read,
 		ds28e16_ds_challenge_store);
-static DEVICE_ATTR(ds_S_secret, S_IRUGO | S_IWUSR | S_IWGRP,
+static DEVICE_ATTR(ds_S_secret, 0600,
 		ds28e16_ds_S_secret_status_read,
 		ds28e16_ds_S_secret_store);
-static DEVICE_ATTR(ds_auth_ANON, S_IRUGO | S_IWUSR | S_IWGRP,
+static DEVICE_ATTR(ds_auth_ANON, 0600,
 		ds28e16_ds_auth_ANON_status_read,
 		ds28e16_ds_auth_ANON_store);
-static DEVICE_ATTR(ds_auth_BDCONST, S_IRUGO | S_IWUSR | S_IWGRP,
+static DEVICE_ATTR(ds_auth_BDCONST, 0600,
 		ds28e16_ds_auth_BDCONST_status_read,
 		ds28e16_ds_auth_BDCONST_store);
 static DEVICE_ATTR(ds_Auth_Result, S_IRUGO,
@@ -1844,12 +1881,11 @@ static int ds28e16_probe(struct platform_device *pdev)
 	return 0;
 
 ds28e16_create_group_err:
-//sysfs_remove_groups(&ds28e16_data->dev->kobj, &(&ds_attr_group));
+	verify_psy_unregister(ds28e16_data);
 ds28e16_psy_register_err:
-mutex_destroy(&ds_cmd_lock);   //2022_4_20 updated
-dev_set_drvdata(ds28e16_data->dev, NULL);
+	mutex_destroy(&ds_cmd_lock);   //2022_4_20 updated
+	platform_set_drvdata(pdev, NULL);
 ds28e16_parse_dt_err:
-	kfree(ds28e16_data);
 	return retval;
 }
 
@@ -1857,9 +1893,14 @@ static int ds28e16_remove(struct platform_device *pdev)
 {
 	struct ds28e16_data *ds28e16_data = platform_get_drvdata(pdev);
 
-	mutex_destroy(&ds_cmd_lock);   //2022_4_19 updated
+	if (!ds28e16_data)
+		return 0;
+
+	cancel_delayed_work_sync(&ds28e16_data->authentic_work);
+	sysfs_remove_group(&ds28e16_data->dev->kobj, &ds_attr_group);
 	verify_psy_unregister(ds28e16_data);
-	kfree(ds28e16_data);
+	mutex_destroy(&ds_cmd_lock);   //2022_4_19 updated
+	platform_set_drvdata(pdev, NULL);
 	return 0;
 }
 

@@ -32,9 +32,33 @@
 */
 //  SHA3_HMAC - HMAC using SHA3-256
 #include "ucl_sha3.h"
+#include "ucl_retdefs.h"
 #include <linux/string.h>
 #define SHA3_256_HMAC
 #include "sha384_software.h"
+
+static int sha3_256_hmac_phase(const unsigned char *pad,
+			       const unsigned char *data,
+			       int data_len, unsigned char *out)
+{
+	ucl_sha3_ctx_t ctx;
+	int ret;
+
+	ret = ucl_sha3_256_init(&ctx);
+	if (ret != UCL_OK)
+		goto out;
+	ret = ucl_sha3_core(&ctx, pad, 136);
+	if (ret != UCL_OK)
+		goto out;
+	ret = ucl_sha3_core(&ctx, data, (unsigned int)data_len);
+	if (ret != UCL_OK)
+		goto out;
+	ret = ucl_sha3_finish(out, &ctx);
+
+out:
+	memzero_explicit(&ctx, sizeof(ctx));
+	return ret;
+}
 
 //---------------------------------------------------------------------------
 /// Compute HMAC using SHA3-256.
@@ -61,10 +85,9 @@
 int sha3_256_hmac(unsigned char *key, int key_len, unsigned char *message, int msg_len, unsigned char *mac)
 {
 	int i;
+	int ret = 0;
 	unsigned char thash[256];
 	unsigned char tmac[256];
-	unsigned char cat_input_thash[1024];
-	unsigned char cat_input_final[1024];
 
 	int blocksize = 136;
 	int hashsize = 32;
@@ -75,12 +98,12 @@ int sha3_256_hmac(unsigned char *key, int key_len, unsigned char *message, int m
 	memset(ipad, 0x36, blocksize);
 
 	//  Check to see if key is larger then blocksize
-	if (key_len > blocksize)
-		return 0;  // Not supported
+	if (key_len < 0 || key_len > blocksize)
+		goto out;
 
 	// check for blocks too big
-	if (msg_len > 512)
-		return 0;
+	if (msg_len < 0 || msg_len > 512)
+		goto out;
 
 	// Loop through bytes of ipad/opad and XOR with key
 	for (i = 0; i < key_len; i++) {
@@ -91,18 +114,21 @@ int sha3_256_hmac(unsigned char *key, int key_len, unsigned char *message, int m
 	}
 
 	// thash = hash(ipad || message)
-	memcpy(cat_input_thash, ipad, blocksize);
-	memcpy(&cat_input_thash[blocksize], message, msg_len);
-
-	ucl_sha3_256(thash, cat_input_thash, blocksize + msg_len);
+	if (sha3_256_hmac_phase(ipad, message, msg_len, thash) != UCL_OK)
+		goto out;
 
 	// return hash(opad || thash)
-	memcpy(cat_input_final, opad, blocksize);
-	memcpy(&cat_input_final[blocksize], thash, hashsize);
-
-	ucl_sha3_256(tmac, cat_input_final, blocksize + hashsize);
+	if (sha3_256_hmac_phase(opad, thash, hashsize, tmac) != UCL_OK)
+		goto out;
 
 	memcpy(mac, tmac, hashsize);
+	ret = 1;
 
-	return 1;
+out:
+	memzero_explicit(ipad, sizeof(ipad));
+	memzero_explicit(opad, sizeof(opad));
+	memzero_explicit(thash, sizeof(thash));
+	memzero_explicit(tmac, sizeof(tmac));
+
+	return ret;
 }
