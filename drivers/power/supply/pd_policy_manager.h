@@ -89,7 +89,7 @@ enum pm_state {
 #define IBAT_REG_STATUS_SHIFT       1
 
 #define VBAT_REG_STATUS_MASK        (1 << VBAT_REG_STATUS_SHIFT)
-#define IBAT_REG_STATUS_MASK        (1 << VBAT_REG_STATUS_SHIFT)
+#define IBAT_REG_STATUS_MASK        (1 << IBAT_REG_STATUS_SHIFT)
 
 
 struct sw_device {
@@ -184,10 +184,8 @@ struct usbpd_pm {
 
     struct notifier_block nb;
 
-    bool   psy_change_running;
     struct work_struct cp_psy_change_work;
     struct work_struct usb_psy_change_work;
-    spinlock_t psy_change_lock;
 
     struct power_supply *cp_psy;
     struct power_supply *cp_sec_psy;

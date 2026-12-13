@@ -132,7 +132,7 @@ static int sc8551_mode_data[] = {
 #define IBAT_REG_STATUS_SHIFT		1
 
 #define VBAT_REG_STATUS_MASK		(1 << VBAT_REG_STATUS_SHIFT)
-#define IBAT_REG_STATUS_MASK		(1 << VBAT_REG_STATUS_SHIFT)
+#define IBAT_REG_STATUS_MASK		(1 << IBAT_REG_STATUS_SHIFT)
 
 #define sc_err(fmt, ...)								\
 do {											\
@@ -222,6 +222,7 @@ struct sc8551 {
 	bool irq_waiting;
 	bool irq_disabled;
 	bool resume_completed;
+	bool shutting_down;
 
 	bool batt_present;
 	bool vbus_present;
@@ -1011,7 +1012,7 @@ static int sc8551_set_adc_scan(struct sc8551 *sc, int channel, bool enable)
 	u8 shift;
 	u8 val;
 
-	if (channel > ADC_MAX_NUM)
+	if (channel < 0 || channel >= ADC_MAX_NUM)
 		return -EINVAL;
 
 	if (channel == ADC_IBUS) {
@@ -1681,7 +1682,7 @@ static ssize_t sc8551_store_register(struct device *dev,
 }
 
 
-static DEVICE_ATTR(registers, 0660, sc8551_show_registers, sc8551_store_register);
+static DEVICE_ATTR(registers, 0600, sc8551_show_registers, sc8551_store_register);
 
 static void sc8551_create_device_node(struct device *dev)
 {
@@ -1849,22 +1850,25 @@ static int sc8551_charger_set_property(struct power_supply *psy,
 				       const union power_supply_propval *val)
 {
 	struct sc8551 *sc = power_supply_get_drvdata(psy);
-	
+	int ret = 0;
+
 	switch (prop) {
 	case POWER_SUPPLY_PROP_CHARGING_ENABLED:
-		sc8551_enable_charge(sc, val->intval);
-		sc8551_check_charge_enabled(sc, &sc->charge_enabled);
+		ret = sc8551_enable_charge(sc, val->intval);
+		if (ret < 0)
+			return ret;
+		ret = sc8551_check_charge_enabled(sc, &sc->charge_enabled);
 		sc_info("POWER_SUPPLY_PROP_CHARGING_ENABLED: %s\n",
 				val->intval ? "enable" : "disable");
 		break;
 	case POWER_SUPPLY_PROP_PRESENT:
-		sc8551_set_present(sc, !!val->intval);
+		ret = sc8551_set_present(sc, !!val->intval);
 		break;
 	default:
 		return -EINVAL;
 	}
 
-	return 0;
+	return ret;
 }
 
 
@@ -1905,16 +1909,27 @@ static int sc8551_psy_register(struct sc8551 *sc)
 	sc->psy_desc.property_is_writeable = sc8551_charger_is_writeable;
 
 
-	sc->fc2_psy = devm_power_supply_register(sc->dev, 
+	sc->fc2_psy = power_supply_register(sc->dev,
 			&sc->psy_desc, &sc->psy_cfg);
 	if (IS_ERR(sc->fc2_psy)) {
+		int ret = PTR_ERR(sc->fc2_psy);
+
+		sc->fc2_psy = NULL;
 		sc_err("failed to register fc2_psy\n");
-		return PTR_ERR(sc->fc2_psy);
+		return ret;
 	}
 
 	sc_info("%s power supply register successfully\n", sc->psy_desc.name);
 
 	return 0;
+}
+
+static void sc8551_psy_unregister(struct sc8551 *sc)
+{
+	if (sc->fc2_psy) {
+		power_supply_unregister(sc->fc2_psy);
+		sc->fc2_psy = NULL;
+	}
 }
 
 static void sc8551_check_alarm_status(struct sc8551 *sc)
@@ -2058,10 +2073,15 @@ static void sc8551_dump_important_regs(struct sc8551 *sc)
 static irqreturn_t sc8551_charger_interrupt(int irq, void *dev_id)
 {
 	struct sc8551 *sc = dev_id;
+	bool notify = false;
 
 	sc_dbg("INT OCCURED\n");
 #if 1
 	mutex_lock(&sc->irq_complete);
+	if (sc->shutting_down) {
+		mutex_unlock(&sc->irq_complete);
+		return IRQ_HANDLED;
+	}
 	sc->irq_waiting = true;
 	if (!sc->resume_completed) {
 		dev_dbg(sc->dev, "IRQ triggered before device-resume\n");
@@ -2073,6 +2093,7 @@ static irqreturn_t sc8551_charger_interrupt(int irq, void *dev_id)
 		return IRQ_HANDLED;
 	}
 	sc->irq_waiting = false;
+	notify = (sc->fc2_psy != NULL);
 #if 0
 	/* TODO */
 	sc8551_dump_important_regs(sc);
@@ -2082,6 +2103,9 @@ static irqreturn_t sc8551_charger_interrupt(int irq, void *dev_id)
 #endif
 	mutex_unlock(&sc->irq_complete);
 #endif
+
+	if (notify)
+		power_supply_changed(sc->fc2_psy);
 
 	return IRQ_HANDLED;
 }
@@ -2145,7 +2169,6 @@ static int sc8551_charger_probe(struct i2c_client *client,
 	}
 	
 	i2c_set_clientdata(client, sc);
-	sc8551_create_device_node(&(client->dev));
 
 	match = of_match_node(sc8551_charger_match_table, node);
 	if (match == NULL) {
@@ -2179,6 +2202,8 @@ static int sc8551_charger_probe(struct i2c_client *client,
 	if (ret)
 		goto err_free;
 
+	sc8551_create_device_node(&(client->dev));
+
 	if (client->irq) {
 		ret = devm_request_threaded_irq(&client->dev, client->irq,
 				NULL, sc8551_charger_interrupt,
@@ -2199,19 +2224,19 @@ static int sc8551_charger_probe(struct i2c_client *client,
 	sc_info("sc8551 probe successfully, Part Num:%d\n!", sc->part_no);
 
 
-	pr_err("2012.09.04 wsy %s: end\n", __func__);
+	pr_info("2012.09.04 wsy %s: end\n", __func__);
 
 	return 0;
 
 err_register_irq:
-	power_supply_unregister(sc->fc2_psy);
+	device_remove_file(&client->dev, &dev_attr_registers);
+	sc8551_psy_unregister(sc);
 err_free:
 	mutex_destroy(&sc->irq_complete);
 	mutex_destroy(&sc->charging_disable_lock);
 	mutex_destroy(&sc->data_lock);
 	mutex_destroy(&sc->i2c_rw_lock);
-
-	devm_kfree(&client->dev,sc);
+	i2c_set_clientdata(client, NULL);
 	return ret;
 }
 
@@ -2225,10 +2250,15 @@ static int sc8551_suspend(struct device *dev)
 	struct i2c_client *client = to_i2c_client(dev);
 	struct sc8551 *sc = i2c_get_clientdata(client);
 
+	if (!sc)
+		return 0;
+
 	mutex_lock(&sc->irq_complete);
 	sc->resume_completed = false;
 	mutex_unlock(&sc->irq_complete);
-	sc_err("Suspend successfully!");
+	if (client->irq)
+		synchronize_irq(client->irq);
+	sc_dbg("Suspend successfully!\n");
 
 	return 0;
 }
@@ -2237,8 +2267,16 @@ static int sc8551_suspend_noirq(struct device *dev)
 {
 	struct i2c_client *client = to_i2c_client(dev);
 	struct sc8551 *sc = i2c_get_clientdata(client);
+	bool waiting;
 
-	if (sc->irq_waiting) {
+	if (!sc)
+		return 0;
+
+	mutex_lock(&sc->irq_complete);
+	waiting = sc->irq_waiting;
+	mutex_unlock(&sc->irq_complete);
+
+	if (waiting) {
 		pr_err_ratelimited("Aborting suspend, an interrupt was detected while suspending\n");
 		return -EBUSY;
 	}
@@ -2250,20 +2288,27 @@ static int sc8551_resume(struct device *dev)
 	struct i2c_client *client = to_i2c_client(dev);
 	struct sc8551 *sc = i2c_get_clientdata(client);
 
+	if (!sc)
+		return 0;
 
 	mutex_lock(&sc->irq_complete);
 	sc->resume_completed = true;
 	if (sc->irq_waiting) {
-		sc->irq_disabled = false;
-		enable_irq(client->irq);
+		if (sc->irq_disabled && !sc->shutting_down) {
+			sc->irq_disabled = false;
+			enable_irq(client->irq);
+		}
+		sc->irq_waiting = false;
 		mutex_unlock(&sc->irq_complete);
-		sc8551_charger_interrupt(client->irq, sc);
+		if (client->irq)
+			sc8551_charger_interrupt(client->irq, sc);
 	} else {
 		mutex_unlock(&sc->irq_complete);
 	}
 
-	power_supply_changed(sc->fc2_psy);
-	sc_err("Resume successfully!");
+	if (sc->fc2_psy)
+		power_supply_changed(sc->fc2_psy);
+	sc_dbg("Resume successfully!\n");
 
 	return 0;
 }
@@ -2271,13 +2316,33 @@ static int sc8551_charger_remove(struct i2c_client *client)
 {
 	struct sc8551 *sc = i2c_get_clientdata(client);
 
+	if (!sc)
+		return 0;
+
+	mutex_lock(&sc->irq_complete);
+	sc->shutting_down = true;
+	if (client->irq && !sc->irq_disabled) {
+		disable_irq_nosync(client->irq);
+		sc->irq_disabled = true;
+	}
+	mutex_unlock(&sc->irq_complete);
+
+	if (client->irq) {
+		disable_irq_wake(client->irq);
+		synchronize_irq(client->irq);
+		devm_free_irq(&client->dev, client->irq, sc);
+	}
+
 	sc8551_enable_adc(sc, false);
-	power_supply_unregister(sc->fc2_psy);
+	device_remove_file(&client->dev, &dev_attr_registers);
+	sc8551_psy_unregister(sc);
+	device_init_wakeup(sc->dev, false);
 
 	mutex_destroy(&sc->charging_disable_lock);
 	mutex_destroy(&sc->data_lock);
 	mutex_destroy(&sc->i2c_rw_lock);
 	mutex_destroy(&sc->irq_complete);
+	i2c_set_clientdata(client, NULL);
 
 	return 0;
 }
@@ -2287,7 +2352,22 @@ static void sc8551_charger_shutdown(struct i2c_client *client)
 {
 	struct sc8551 *sc = i2c_get_clientdata(client);
 
+	if (!sc)
+		return;
+
+	mutex_lock(&sc->irq_complete);
+	sc->shutting_down = true;
+	if (client->irq && !sc->irq_disabled) {
+		disable_irq_nosync(client->irq);
+		sc->irq_disabled = true;
+	}
+	mutex_unlock(&sc->irq_complete);
+
 	sc8551_enable_adc(sc, false);
+	if (client->irq) {
+		disable_irq_wake(client->irq);
+		synchronize_irq(client->irq);
+	}
 }
 
 static const struct dev_pm_ops sc8551_pm_ops = {

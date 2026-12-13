@@ -1044,8 +1044,8 @@ static int usbpd_pm_sm(struct usbpd_pm *pdpm)
     static bool stop_sw;
     static bool recover;
 
-    pr_err("pm_sm state phase :%d\n", pdpm->state);
-    pr_err("pm_sm vbus_vol:%d vbat_vol:%d ibat_curr:%d\n",
+    pr_debug("pm_sm state phase :%d\n", pdpm->state);
+    pr_debug("pm_sm vbus_vol:%d vbat_vol:%d ibat_curr:%d\n",
 		pdpm->cp.vbus_volt, pdpm->cp.vbat_volt, pdpm->cp.ibat_curr);
     switch (pdpm->state) {
     case PD_PM_STATE_ENTRY:
@@ -1292,11 +1292,7 @@ static void usbpd_pd_contact(struct usbpd_pm *pdpm, bool connected)
 
 static void cp_psy_change_work(struct work_struct *work)
 {
-    struct usbpd_pm *pdpm = container_of(work, struct usbpd_pm,
-                    cp_psy_change_work);
-
-	pr_err("cp_psy_change_work\n");
-    pdpm->psy_change_running = false;
+	pr_debug("cp_psy_change_work\n");
 }
 
 
@@ -1325,14 +1321,18 @@ static int usbpd_check_plugout(struct usbpd_pm *pdpm)
 static void usb_psy_change_work(struct work_struct *work)
 {
 	int ret = 0;
-	union power_supply_propval propval;
+	union power_supply_propval propval = {0, };
 	struct usbpd_pm *pdpm = container_of(work, struct usbpd_pm,
 					usb_psy_change_work);
 
-    usbpd_check_plugout(pdpm);
+	usbpd_check_plugout(pdpm);
 	ret = power_supply_get_property(pdpm->usb_psy, POWER_SUPPLY_PROP_PD_ACTIVE, &propval);
+	if (ret < 0) {
+		pr_err("get pd_active failed, ret=%d\n", ret);
+		return;
+	}
 
-	pr_err("pre_pd_active %d,now:%d\n",pdpm->pd_active, propval.intval);
+	pr_debug("pre_pd_active %d,now:%d\n", pdpm->pd_active, propval.intval);
 
 	if (!pdpm->pd_active && propval.intval == 2)
 		usbpd_pd_contact(pdpm, true);
@@ -1341,9 +1341,6 @@ static void usb_psy_change_work(struct work_struct *work)
 			usbpd_select_pdo(pdpm,9000,2000);
 	} else if (pdpm->pd_active && !propval.intval)
 		usbpd_pd_contact(pdpm, false);
-
-	pdpm->psy_change_running = false;
-
 }
 
 
@@ -1352,13 +1349,11 @@ static int usbpd_psy_notifier_cb(struct notifier_block *nb,
 {
     struct usbpd_pm *pdpm = container_of(nb, struct usbpd_pm, nb);
     struct power_supply *psy = data;
-    unsigned long flags;
 
-	pr_err("usbpd_psy_notifier_cb  start\n");
-	pr_err("nopmi_init_usb_psy:0x%x\n", (char *)psy);
+	pr_debug("usbpd_psy_notifier_cb  start\n");
 
     if (event != PSY_EVENT_PROP_CHANGED)
-        return NOTIFY_OK;
+        return NOTIFY_DONE;
 
     usbpd_check_cp_psy(pdpm);
 	if (pm_config.cp_sec_enable) {
@@ -1381,20 +1376,36 @@ static int usbpd_psy_notifier_cb(struct notifier_block *nb,
 
 	if (!pdpm->cp_psy || !pdpm->usb_psy)
 		return NOTIFY_OK;
-    if (psy == pdpm->cp_psy || psy == pdpm->usb_psy) {
-        spin_lock_irqsave(&pdpm->psy_change_lock, flags);
-        pr_err("[SC manager] >>>pdpm->psy_change_running : %d\n", pdpm->psy_change_running);
-        if (!pdpm->psy_change_running) {
-            pdpm->psy_change_running = true;
-            if (psy == pdpm->cp_psy)
-                schedule_work(&pdpm->cp_psy_change_work);
-            else
-                schedule_work(&pdpm->usb_psy_change_work);
-        }
-        spin_unlock_irqrestore(&pdpm->psy_change_lock, flags);
-    }
+	if (psy == pdpm->cp_psy)
+		schedule_work(&pdpm->cp_psy_change_work);
+	else if (psy == pdpm->usb_psy)
+		schedule_work(&pdpm->usb_psy_change_work);
 
     return NOTIFY_OK;
+}
+
+static void usbpd_clear_psy(struct usbpd_pm *pdpm)
+{
+	if (pdpm->cp_psy) {
+		power_supply_put(pdpm->cp_psy);
+		pdpm->cp_psy = NULL;
+	}
+	if (pdpm->cp_sec_psy) {
+		power_supply_put(pdpm->cp_sec_psy);
+		pdpm->cp_sec_psy = NULL;
+	}
+	if (pdpm->sw_psy) {
+		power_supply_put(pdpm->sw_psy);
+		pdpm->sw_psy = NULL;
+	}
+	if (pdpm->usb_psy) {
+		power_supply_put(pdpm->usb_psy);
+		pdpm->usb_psy = NULL;
+	}
+	if (pdpm->bms_psy) {
+		power_supply_put(pdpm->bms_psy);
+		pdpm->bms_psy = NULL;
+	}
 }
 
 static int __init usbpd_pm_init(void)
@@ -1402,17 +1413,15 @@ static int __init usbpd_pm_init(void)
 	struct usbpd_pm *pdpm;
 	int ret = 0;
 	static int probe_cnt = 0;
-	pr_err("usbpd_pm_init start: probe_cnt:%d\n", ++probe_cnt);
+	pr_info("usbpd_pm_init start: probe_cnt:%d\n", ++probe_cnt);
 
-	pr_err("2012.09.04 wsy %s: start\n", __func__);
+	pr_debug("2012.09.04 wsy %s: start\n", __func__);
 
     pdpm = kzalloc(sizeof(*pdpm), GFP_KERNEL);
     if (!pdpm)
         return -ENOMEM;
 
     __pdpm = pdpm;
-
-    spin_lock_init(&pdpm->psy_change_lock);
 
 	//get master/slave cp phy
 	usbpd_check_cp_psy(pdpm);
@@ -1432,18 +1441,20 @@ static int __init usbpd_pm_init(void)
 		{
 			ret = -EPROBE_DEFER;
 			if (probe_cnt <= 10)
-				return ret;
+				goto err_psy;
 		}
 	}
 	if(!pdpm->cp_psy || (pm_config.cp_sec_enable && !pdpm->cp_sec_psy) || !pdpm->usb_psy){
 		ret = -EPROBE_DEFER;
 		if (probe_cnt <= 10)
-			return ret;
+			goto err_psy;
 	}
 	//usbpd_check_pca_chg_swchg(pdpm);
 	INIT_WORK(&pdpm->cp_psy_change_work, cp_psy_change_work);
     INIT_WORK(&pdpm->usb_psy_change_work, usb_psy_change_work);
 	INIT_DELAYED_WORK(&pdpm->pm_work, usbpd_pm_workfunc);
+
+	pdpm->fcc_votable = find_votable("FCC");
 
 	if(NOPMI_CHARGER_IC_MAXIM == nopmi_get_charger_ic_type())
 	{
@@ -1457,24 +1468,49 @@ static int __init usbpd_pm_init(void)
 						TCP_NOTIFY_TYPE_USB);
 		if (ret < 0) {
 			pr_err("register tcpc notifier fail\n");
-			return ret;
+			goto err_psy;
 		}
 	}
     pdpm->nb.notifier_call = usbpd_psy_notifier_cb;
-    power_supply_reg_notifier(&pdpm->nb);
+    ret = power_supply_reg_notifier(&pdpm->nb);
+    if (ret < 0) {
+        pr_err("register psy notifier fail: %d\n", ret);
+        goto err_tcp_notifier;
+    }
 
-	pdpm->fcc_votable = find_votable("FCC");
-	pr_err("usbpd_pm_init end\n");
-	pr_err("2012.09.04 wsy %s: end\n", __func__);
+	pr_info("usbpd_pm_init end\n");
+	pr_debug("2012.09.04 wsy %s: end\n", __func__);
     return 0;
+
+err_tcp_notifier:
+	if (NOPMI_CHARGER_IC_MAXIM != nopmi_get_charger_ic_type() && pdpm->tcpc)
+		unregister_tcp_dev_notifier(pdpm->tcpc, &pdpm->tcp_nb,
+					    TCP_NOTIFY_TYPE_USB);
+	cancel_work_sync(&pdpm->cp_psy_change_work);
+	cancel_work_sync(&pdpm->usb_psy_change_work);
+	cancel_delayed_work_sync(&pdpm->pm_work);
+err_psy:
+	usbpd_clear_psy(pdpm);
+	__pdpm = NULL;
+	kfree(pdpm);
+	return ret;
 }
 
 static void __exit usbpd_pm_exit(void)
 {
+    if (!__pdpm)
+        return;
+
+    if (NOPMI_CHARGER_IC_MAXIM != nopmi_get_charger_ic_type() && __pdpm->tcpc)
+        unregister_tcp_dev_notifier(__pdpm->tcpc, &__pdpm->tcp_nb,
+                                    TCP_NOTIFY_TYPE_USB);
     power_supply_unreg_notifier(&__pdpm->nb);
-    cancel_delayed_work(&__pdpm->pm_work);
     cancel_work_sync(&__pdpm->cp_psy_change_work);
     cancel_work_sync(&__pdpm->usb_psy_change_work);
+    cancel_delayed_work_sync(&__pdpm->pm_work);
+    usbpd_clear_psy(__pdpm);
+    kfree(__pdpm);
+    __pdpm = NULL;
 }
 
 late_initcall(usbpd_pm_init);
