@@ -573,6 +573,8 @@ void max77729_pdo_list(struct max77729_usbc_platform_data *usbc_data, unsigned c
 			| (data[5 + (i * 4)] << 24));
 
 		pr_info("%s : PDO[%d] = 0x%x\n", __func__, i, pdo_obj.data);
+		if (i < ARRAY_SIZE(usbc_data->received_pdos))
+			usbc_data->received_pdos[i] = pdo_obj.data;
 
 		switch (pdo_obj.BITS_supply.type) {
 		case PDO_TYPE_FIXED:
@@ -615,6 +617,9 @@ void max77729_pdo_list(struct max77729_usbc_platform_data *usbc_data, unsigned c
 				temp);
 	}
 
+	for (i = temp; i < ARRAY_SIZE(usbc_data->received_pdos); i++)
+		usbc_data->received_pdos[i] = 0;
+
 	for (i = temp + 1; i <= MAX_PDO_NUM; i++)
 		memset(&pd_data->pd_noti.sink_status.power_list[i], 0,
 		       sizeof(pd_data->pd_noti.sink_status.power_list[i]));
@@ -638,8 +643,8 @@ void max77729_pdo_list(struct max77729_usbc_platform_data *usbc_data, unsigned c
 
 	usbc_data->pd_data->pdo_list = true;
 	max77729_process_pd(usbc_data);
-	/* if (do_power_nego) */
-		/* set_pd_active(usbc_data, pd_data->pd_noti.sink_status.has_apdo ? 2 : 1); */
+	if (do_power_nego && pd_data->cc_status != CC_NO_CONN)
+		set_pd_active(usbc_data, pd_data->pd_noti.sink_status.has_apdo ? 2 : 1);
 }
 
 void max77729_current_pdo(struct max77729_usbc_platform_data *usbc_data, unsigned char *data)
