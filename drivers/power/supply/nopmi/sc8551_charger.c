@@ -1973,32 +1973,47 @@ static void sc8551_check_alarm_status(struct sc8551 *sc)
 	if (!ret && (stat & 0x50))
 		sc_err("Reg[05]BUS_UCPOVP = 0x%02X\n", stat);
 
+	ret = sc8551_read_byte(sc, SC8551_REG_10, &stat);
+	if (!ret) {
+		sc->bat_therm_alarm = !!(stat & SC8551_TSBUS_TSBAT_ALM_STAT_MASK);
+		sc->bus_therm_alarm = !!(stat & SC8551_TSBUS_TSBAT_ALM_STAT_MASK);
+		sc->die_therm_alarm = !!(stat & SC8551_TDIE_ALM_STAT_MASK);
+	}
+
 	ret = sc8551_read_byte(sc, SC8551_REG_0A, &stat);
-	if (!ret && (stat & 0x02))
-		sc_err("Reg[0A]CONV_OCP = 0x%02X\n", stat);
+	if (!ret) {
+		if (stat & 0x02)
+			sc_dbg("Reg[0A]CONV_OCP = 0x%02X\n", stat);
+		if (stat & (SC8551_TSHUT_STAT_MASK | SC8551_TSHUT_FLAG_MASK))
+			sc->therm_shutdown_flag = true;
+	}
 
 	mutex_unlock(&sc->data_lock);
 }
 
 static void sc8551_check_fault_status(struct sc8551 *sc)
 {
-	int ret;
+	int ret, stat_ret, tshut_ret;
 	u8 flag = 0;
 	u8 stat = 0;
-	bool changed = false;
+	u8 conv_stat = 0;
 
 	mutex_lock(&sc->data_lock);
 
-	ret = sc8551_read_byte(sc, SC8551_REG_10, &stat);
-	if (!ret && stat)
-		sc_err("FAULT_STAT = 0x%02X\n", stat);
+	stat_ret = sc8551_read_byte(sc, SC8551_REG_10, &stat);
+	if (!stat_ret) {
+		if (stat)
+			sc_err("FAULT_STAT = 0x%02X\n", stat);
+		sc->bat_therm_alarm = !!(stat & SC8551_TSBUS_TSBAT_ALM_STAT_MASK);
+		sc->bus_therm_alarm = !!(stat & SC8551_TSBUS_TSBAT_ALM_STAT_MASK);
+		sc->die_therm_alarm = !!(stat & SC8551_TDIE_ALM_STAT_MASK);
+	}
 
 	ret = sc8551_read_byte(sc, SC8551_REG_11, &flag);
 	if (!ret && flag)
 		sc_err("FAULT_FLAG = 0x%02X\n", flag);
 
 	if (!ret && flag != sc->prev_fault) {
-		changed = true;
 		sc->prev_fault = flag;
 		sc->bat_ovp_fault = !!(flag & BAT_OVP_FAULT);
 		sc->bat_ocp_fault = !!(flag & BAT_OCP_FAULT);
@@ -2006,10 +2021,22 @@ static void sc8551_check_fault_status(struct sc8551 *sc)
 		sc->bus_ocp_fault = !!(flag & BUS_OCP_FAULT);
 		sc->bat_therm_fault = !!(flag & TS_BAT_FAULT);
 		sc->bus_therm_fault = !!(flag & TS_BUS_FAULT);
-
-		sc->bat_therm_alarm = !!(flag & TBUS_TBAT_ALARM);
-		sc->bus_therm_alarm = !!(flag & TBUS_TBAT_ALARM);
+		if (stat_ret) {
+			sc->bat_therm_alarm = !!(flag & TBUS_TBAT_ALARM);
+			sc->bus_therm_alarm = !!(flag & TBUS_TBAT_ALARM);
+		}
 	}
+
+	tshut_ret = sc8551_read_byte(sc, SC8551_REG_0A, &conv_stat);
+	if (!tshut_ret) {
+		sc->therm_shutdown_stat = !!(conv_stat & SC8551_TSHUT_STAT_MASK);
+		sc->die_therm_fault = sc->therm_shutdown_stat ||
+				      !!(conv_stat & SC8551_TSHUT_FLAG_MASK) ||
+				      sc->therm_shutdown_flag;
+	} else {
+		sc->die_therm_fault = sc->therm_shutdown_flag;
+	}
+	sc->therm_shutdown_flag = false;
 
 	mutex_unlock(&sc->data_lock);
 }

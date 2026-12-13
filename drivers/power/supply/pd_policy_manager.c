@@ -1238,20 +1238,20 @@ static void usbpd_pm_workfunc(struct work_struct *work)
     usbpd_pm_update_cp_sec_status(pdpm);
     usbpd_update_ibat_curr(pdpm);
 
-    if (!usbpd_pm_sm(pdpm) && pdpm->pd_active)
+    if (!usbpd_pm_sm(pdpm) && READ_ONCE(pdpm->pd_active))
         schedule_delayed_work(&pdpm->pm_work, msecs_to_jiffies(PM_WORK_RUN_INTERVAL));
 
 }
 
 static void usbpd_pm_disconnect(struct usbpd_pm *pdpm)
 {
+    cancel_delayed_work_sync(&pdpm->pm_work);
     usbpd_pm_enable_cp(pdpm, false);
     usbpd_pm_check_cp_enabled(pdpm);
     if (pm_config.cp_sec_enable) {
         usbpd_pm_enable_cp_sec(pdpm, false);
         usbpd_pm_check_cp_sec_enabled(pdpm);
     }
-    cancel_delayed_work(&pdpm->pm_work);
 
     if (!pdpm->sw.charge_enabled) {
         usbpd_pm_enable_sw(pdpm, true);
@@ -1268,8 +1268,8 @@ static void usbpd_pm_disconnect(struct usbpd_pm *pdpm)
 
 static void usbpd_pd_contact(struct usbpd_pm *pdpm, bool connected)
 {
-    pdpm->pd_active = connected;
-    pr_err("usbpd_pd_contact  pd_active %d\n", pdpm->pd_active);
+    WRITE_ONCE(pdpm->pd_active, connected);
+    pr_debug("usbpd_pd_contact  pd_active %d\n", READ_ONCE(pdpm->pd_active));
     if (connected) {
         msleep(10);
 		if(NOPMI_CHARGER_IC_MAXIM == nopmi_get_charger_ic_type())
@@ -1284,7 +1284,7 @@ static void usbpd_pd_contact(struct usbpd_pm *pdpm, bool connected)
         if (pdpm->pps_supported)
             schedule_delayed_work(&pdpm->pm_work, 0);
 		else
-			pdpm->pd_active = false;
+			WRITE_ONCE(pdpm->pd_active, false);
     } else {
         usbpd_pm_disconnect(pdpm);
     }
@@ -1332,15 +1332,19 @@ static void usb_psy_change_work(struct work_struct *work)
 		return;
 	}
 
-	pr_debug("pre_pd_active %d,now:%d\n", pdpm->pd_active, propval.intval);
+	{
+		bool pd_active = READ_ONCE(pdpm->pd_active);
 
-	if (!pdpm->pd_active && propval.intval == 2)
-		usbpd_pd_contact(pdpm, true);
-	else if (!pdpm->pd_active && propval.intval == 1) {
-		if(NOPMI_CHARGER_IC_SYV == nopmi_get_charger_ic_type())
-			usbpd_select_pdo(pdpm,9000,2000);
-	} else if (pdpm->pd_active && !propval.intval)
-		usbpd_pd_contact(pdpm, false);
+		pr_debug("pre_pd_active %d,now:%d\n", pd_active, propval.intval);
+
+		if (!pd_active && propval.intval == 2)
+			usbpd_pd_contact(pdpm, true);
+		else if (!pd_active && propval.intval == 1) {
+			if(NOPMI_CHARGER_IC_SYV == nopmi_get_charger_ic_type())
+				usbpd_select_pdo(pdpm,9000,2000);
+		} else if (pd_active && !propval.intval)
+			usbpd_pd_contact(pdpm, false);
+	}
 }
 
 

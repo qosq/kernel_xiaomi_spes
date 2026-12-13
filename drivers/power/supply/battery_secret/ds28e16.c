@@ -1221,7 +1221,13 @@ static int verify_get_property(struct power_supply *psy, enum power_supply_prope
 		}
 		break;
 	case POWER_SUPPLY_PROP_PAGENUMBER:
-		val->intval = pagenumber;
+		val->intval = READ_ONCE(pagenumber);
+		break;
+	case POWER_SUPPLY_PROP_AUTH_ANON:
+		val->intval = READ_ONCE(auth_ANON) ? 1 : 0;
+		break;
+	case POWER_SUPPLY_PROP_AUTH_BDCONST:
+		val->intval = READ_ONCE(auth_BDCONST) ? 1 : 0;
 		break;
 	case POWER_SUPPLY_PROP_ROMID:
 		ret = ds28el16_Read_RomID_retry(romid);
@@ -1284,7 +1290,7 @@ static int verify_set_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_PAGENUMBER:
 		if (val->intval < 0 || val->intval >= MAX_PAGENUM)
 			return -EINVAL;
-		pagenumber = val->intval;
+		WRITE_ONCE(pagenumber, val->intval);
 		break;
 /*
 	case POWER_SUPPLY_PROP_PAGEDATA:
@@ -1304,10 +1310,10 @@ static int verify_set_property(struct power_supply *psy,
 		break;
 */
 	case POWER_SUPPLY_PROP_AUTH_ANON:
-		auth_ANON  = val->intval;
+		WRITE_ONCE(auth_ANON, val->intval);
 		break;
 	case POWER_SUPPLY_PROP_AUTH_BDCONST:
-		auth_BDCONST   = val->intval;
+		WRITE_ONCE(auth_BDCONST, val->intval);
 		break;
 	default:
 		ds_err("unsupported property %d\n", prop);
