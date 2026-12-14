@@ -3648,7 +3648,7 @@ static ssize_t mdss_fb_set_ea_enable(struct device *dev,
 {
 	u32 ea_enable;
 
-	if (!screen_on)
+	if (!READ_ONCE(screen_on))
 		goto exit;
 
 	if (sscanf(buf, "%d", &ea_enable) != 1) {
@@ -3657,8 +3657,6 @@ static ssize_t mdss_fb_set_ea_enable(struct device *dev,
 	}
 
 	ea_panel_mode_ctrl(set_panel, ea_enable != 0);
-
-	goto exit;
 
 exit:
 	return len;
@@ -4936,14 +4934,14 @@ static int dsi_panel_dc_dim_notifier_callback(struct notifier_block *self, unsig
 		blank = *(int *)(evdata->data);
 		switch (blank) {
 		case DRM_BLANK_POWERDOWN:
-			if (!screen_on)
+			if (!READ_ONCE(screen_on))
 				break;
-			screen_on = false;
+			WRITE_ONCE(screen_on, false);
 			break;
 		case DRM_BLANK_UNBLANK:
-			if (screen_on)
+			if (READ_ONCE(screen_on))
 				break;
-			screen_on = true;
+			WRITE_ONCE(screen_on, true);
 			break;
 		default:
 			break;

@@ -299,7 +299,7 @@ int lct_fts_set_charger_mode(bool en)
 		ret = fts_ex_mode_switch(MODE_CHARGER, DISABLE);
 	}
 
-	FTS_INFO("charger mode:%d", ts_data->charger_mode);
+	FTS_INFO("charger mode:%d", en);
 	return ret;
 }
 
