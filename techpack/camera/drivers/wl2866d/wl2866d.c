@@ -227,30 +227,31 @@ static int wl2866d_init_register(void)
 static int wl2866d_match_id(struct device *dev)
 {
     int ret = 0;
+    u32 val = 0;
 
-    ret = of_property_read_u32(dev->of_node, "id_reg",
-        (u32 *) &(wl2866d_data.id_reg));
-    if (ret)
+    ret = of_property_read_u32(dev->of_node, "id_reg", &val);
+    if (ret || val > U8_MAX)
     {
         pr_err("id_reg missing or invalid\n");
-        return ret;
+        return ret ? ret : -EINVAL;
     }
+    wl2866d_data.id_reg = val;
 
-    ret = of_property_read_u32(dev->of_node, "id_val",
-                (u32 *) &(wl2866d_data.id_val));
-    if (ret)
+    ret = of_property_read_u32(dev->of_node, "id_val", &val);
+    if (ret || val > U8_MAX)
     {
         pr_err("id_val missing or invalid\n");
-        return ret;
+        return ret ? ret : -EINVAL;
     }
+    wl2866d_data.id_val = val;
 
-    ret = of_property_read_u32(dev->of_node, "id_val1",
-                (u32 *) &(wl2866d_data.id_val1));
-    if (ret)
+    ret = of_property_read_u32(dev->of_node, "id_val1", &val);
+    if (ret || val > U8_MAX)
     {
         pr_err("id_val1 missing or invalid\n");
-        return ret;
+        return ret ? ret : -EINVAL;
     }
+    wl2866d_data.id_val1 = val;
 
     ret = wl2866d_read_reg(wl2866d_data.id_reg, &(wl2866d_data.chip_id));
     if (ret < 0 ||
@@ -273,14 +274,16 @@ static int wl2866d_match_id(struct device *dev)
 static int cam_wl2866_init_module_dev(struct device *dev)
 {
     int ret = 0, i = 0;
-    u32 inits[32];
-    ret = of_property_read_u32(dev->of_node, "init_num",
-        (u32 *) &(wl2866d_data.init_num));
-    if (ret)
+    u32 inits[WL2866D_MAX_CONFIG_NUM * 2];
+    u32 init_num = 0;
+
+    ret = of_property_read_u32(dev->of_node, "init_num", &init_num);
+    if (ret || init_num > WL2866D_MAX_CONFIG_NUM)
     {
         pr_err("init_num missing or invalid\n");
-        return ret;
+        return ret ? ret : -EINVAL;
     }
+    wl2866d_data.init_num = init_num;
 
     ret = of_property_read_u32_array(dev->of_node, "inits",
         inits, wl2866d_data.init_num * 2);
@@ -427,26 +430,34 @@ static ssize_t wl2866d_read(
 {
     char *buffer = NULL;
     int ret = 0, num = 0, i = 0;
-    u8 u8add = wl2866d_data.offset, u8val = 0;
-    buffer = kmalloc(WL2866D_IO_BUFFER_LIMIT, GFP_KERNEL);
-    if (buffer == NULL)
-    {
-        pr_err("wl2866d: malloc failed %d\n", ret);
-        return -ENOMEM;
-    }
+    u8 u8add, u8val = 0;
+
+    if (count == 0)
+        return 0;
+
     if (count > WL2866D_IO_REG_LIMIT)
     {
-        pr_err("wl2866d: read count %d > %d\n", count, WL2866D_IO_REG_LIMIT);
+        pr_err("wl2866d: read count %zu > %d\n", count, WL2866D_IO_REG_LIMIT);
         return -ERANGE;
     }
 
-    pr_debug("wl2866d: read %d registers from %02X to %02X.\n",
-        count, u8add, (u8add + count - 1));
+    buffer = kmalloc(WL2866D_IO_BUFFER_LIMIT, GFP_KERNEL);
+    if (buffer == NULL)
+    {
+        pr_err("wl2866d: malloc failed\n");
+        return -ENOMEM;
+    }
+
+    mutex_lock(&wl2866d_mutex);
+    u8add = wl2866d_data.offset;
+    pr_debug("wl2866d: read %zu registers from %02X to %02X.\n",
+        count, u8add, (unsigned int)(u8add + count - 1));
     for (i = 0; i < count; i++, u8add++)
     {
         ret = wl2866d_read_reg(u8add, &u8val);
         if (ret < 0)
         {
+            mutex_unlock(&wl2866d_mutex);
             pr_err("wl2866d: read %X failed %d\n", u8add, ret);
             kfree(buffer);
             return ret;
@@ -459,12 +470,16 @@ static ssize_t wl2866d_read(
         buffer[num++] = ' ';
         pr_debug("wl2866d: read REG[%02X %02X]\n", u8add, u8val);
     }
+    mutex_unlock(&wl2866d_mutex);
 
-    if(copy_to_user(buf, buffer, num))
-		pr_err("wl2866d: %s copy_to_user failed\n", __func__);
+    if (copy_to_user(buf, buffer, num)) {
+        pr_err("wl2866d: %s copy_to_user failed\n", __func__);
+        kfree(buffer);
+        return -EFAULT;
+    }
 
     kfree(buffer);
-    return count;
+    return num;
 }
 
 /*!
@@ -509,9 +524,13 @@ static ssize_t wl2866d_write(
 {
     int ret = 0, i = 0;
     char *buffer = NULL;
+
+    if (count == 0)
+        return 0;
+
     if (count > WL2866D_IO_BUFFER_LIMIT)
     {
-        pr_err("wl2866d: write size %d > %d\n", count, WL2866D_IO_BUFFER_LIMIT);
+        pr_err("wl2866d: write size %zu > %d\n", count, WL2866D_IO_BUFFER_LIMIT);
         return -ERANGE;
     }
     buffer = memdup_user(buf, count);
@@ -520,20 +539,23 @@ static ssize_t wl2866d_write(
         pr_err("wl2866d: can't get user data\n");
         return PTR_ERR(buffer);
     }
-    pr_debug("wl2866d: write %d bytes.\n", count);
-    for (i = 0; i < count; i += 6)
+    pr_debug("wl2866d: write %zu bytes.\n", count);
+    mutex_lock(&wl2866d_mutex);
+    for (i = 0; i + 5 <= count; i += 6)
     {
         u8 u8add = (GetHex(buffer[i + 0]) << 4) | GetHex(buffer[i + 1]);
         u8 u8val = (GetHex(buffer[i + 3]) << 4) | GetHex(buffer[i + 4]);
         ret = wl2866d_write_reg(u8add, u8val);
         if (ret < 0 )
         {
+            mutex_unlock(&wl2866d_mutex);
             pr_err("wl2866d: write failed %d\n", ret);
             kfree(buffer);
             return -ENODEV;
         }
         pr_debug("wl2866d: write REG[%02X %02X]\n", u8add, u8val);
     }
+    mutex_unlock(&wl2866d_mutex);
     kfree(buffer);
     return count;
 }
@@ -551,6 +573,7 @@ loff_t wl2866d_llseek(
     loff_t offset,
     int whence)
 {
+	mutex_lock(&wl2866d_mutex);
 	switch (whence) {
 	case SEEK_CUR:
 		wl2866d_data.offset += offset;
@@ -560,7 +583,8 @@ loff_t wl2866d_llseek(
 		break;
 	}
     pr_debug("wl2866d: update read pos to %02X\n", wl2866d_data.offset);
-	return file->f_pos;;
+	mutex_unlock(&wl2866d_mutex);
+	return file->f_pos;
 }
 
 /*!
@@ -579,7 +603,9 @@ static int wl2866d_open(
         pr_err("wl2866d: open failed.\n");
         return -ENODEV;
     }
+    mutex_lock(&wl2866d_mutex);
     wl2866d_data.offset = 0;
+    mutex_unlock(&wl2866d_mutex);
 	return 0;
 }
 
@@ -727,7 +753,7 @@ static struct i2c_driver wl2866d_i2c_driver =
  */
 static int __init cam_wl2866_init_module(void)
 {
-    u8 ret = 0;
+    int ret = 0;
     int num_retry = 3;
 
     ret = i2c_add_driver(&wl2866d_i2c_driver);
@@ -737,7 +763,7 @@ static int __init cam_wl2866_init_module(void)
             __func__, ret);
         return ret;
     }
-    do{
+    while ((!wl2866d_data.on) && (num_retry > 0)) {
         i2c_del_driver(&wl2866d_i2c_driver);
         ret = i2c_add_driver(&wl2866d_i2c_driver);
         if (ret != 0){
@@ -747,7 +773,7 @@ static int __init cam_wl2866_init_module(void)
         }
         pr_info("wl2866d driver retry num:%d\n", num_retry);
         num_retry--;
-    }while ((!wl2866d_data.on)&&(num_retry > 0));
+    }
 
     pr_info("%s: add wl2866d driver success\n", __func__);
     return ret;
