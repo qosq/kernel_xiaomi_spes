@@ -281,11 +281,13 @@ void lru_gen_refault(struct page *page, void *shadow)
 	struct lru_gen_struct *lrugen;
 	int type = page_is_file_cache(page);
 	int delta = hpage_nr_pages(page);
+	struct mem_cgroup *memcg = page_memcg(page);
 
 	rcu_read_lock();
 
 	recent = lru_gen_test_recent(shadow, type, &lruvec, &token, &workingset);
-	if (!lruvec || lruvec != mem_cgroup_lruvec(page_pgdat(page), page_memcg(page)))
+	if (!lruvec || (!mem_cgroup_disabled() && !memcg) ||
+	    lruvec != mem_cgroup_lruvec(page_pgdat(page), memcg))
 		goto unlock;
 
 	/*
@@ -341,7 +343,7 @@ void *workingset_eviction(struct address_space *mapping, struct page *page)
 {
 	struct pglist_data *pgdat = page_pgdat(page);
 	struct mem_cgroup *memcg = page_memcg(page);
-	int memcgid = mem_cgroup_id(memcg);
+	int memcgid;
 	unsigned long eviction;
 	struct lruvec *lruvec;
 
@@ -353,6 +355,10 @@ void *workingset_eviction(struct address_space *mapping, struct page *page)
 	if (lru_gen_enabled())
 		return lru_gen_eviction(page);
 
+	if (!mem_cgroup_disabled() && !memcg)
+		return NULL;
+
+	memcgid = mem_cgroup_id(memcg);
 	lruvec = mem_cgroup_lruvec(pgdat, memcg);
 	eviction = atomic_long_inc_return(&lruvec->inactive_age);
 	eviction >>= bucket_order;
