@@ -176,29 +176,49 @@ static int cpufreq_thermal_notifier(struct notifier_block *nb,
 }
 
 #ifdef CONFIG_ARCH_QCOM
+static unsigned int get_state_freq(struct cpufreq_cooling_device *cpufreq_cdev,
+			      unsigned long state);
+
 void cpu_limits_set_level(unsigned int cpu, unsigned int max_freq)
 {
 	struct cpufreq_cooling_device *cpufreq_cdev;
-	struct thermal_cooling_device *cdev;
+	struct thermal_cooling_device *cdev = NULL;
 	unsigned int level;
+	unsigned long state = 0;
+	bool found = false;
 
+	mutex_lock(&cooling_list_lock);
 	list_for_each_entry(cpufreq_cdev, &cpufreq_cdev_list, node) {
 		if (cpufreq_cdev->id == cpu) {
-                  //solve the max CPU limit not set by dongchangsicheng 2022/05/17
+			/* solve the max CPU limit not set by dongchangsicheng 2022/05/17 */
 			for (level = 0; level <= cpufreq_cdev->max_level; level++) {
-				int target_freq = cpufreq_cdev->em->table[level].frequency;
-				if (max_freq <= target_freq) {
-					cdev = cpufreq_cdev->cdev;
-					if (cdev){
-						cdev->ops->set_cur_state(cdev, cpufreq_cdev->max_level - level);
-                                        }
+				unsigned long cand_state =
+					cpufreq_cdev->max_level - level;
+				unsigned int target_freq =
+					get_state_freq(cpufreq_cdev, cand_state);
 
+				if (max_freq <= target_freq) {
+					if (cpufreq_cdev->cdev) {
+						cdev = cpufreq_cdev->cdev;
+						get_device(&cdev->device);
+						state = cand_state;
+						found = true;
+					}
 					break;
 				}
 			}
 
 			break;
 		}
+	}
+	mutex_unlock(&cooling_list_lock);
+
+	if (found) {
+		mutex_lock(&cdev->lock);
+		if (cdev->ops && cdev->ops->set_cur_state)
+			cdev->ops->set_cur_state(cdev, state);
+		mutex_unlock(&cdev->lock);
+		put_device(&cdev->device);
 	}
 }
 #endif
