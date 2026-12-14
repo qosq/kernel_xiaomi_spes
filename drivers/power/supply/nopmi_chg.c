@@ -780,7 +780,7 @@ static int nopmi_usb_set_prop(struct power_supply *psy,
 			if (!READ_ONCE(nopmi_chg->removing)) {
 				if (nopmi_chg->usb_online) {
 					if((NOPMI_CHARGER_IC_SYV == nopmi_get_charger_ic_type()) || (NOPMI_CHARGER_IC_MAXIM == nopmi_get_charger_ic_type())||(NOPMI_CHARGER_IC_SC == nopmi_get_charger_ic_type()))
-						pm_wakeup_event(nopmi_chg->dev, 500);
+						pm_wakeup_event(nopmi_chg->dev, 3000);
 					start_nopmi_chg_workfunc();
 				} else {
 					if((NOPMI_CHARGER_IC_SYV == nopmi_get_charger_ic_type()) || (NOPMI_CHARGER_IC_MAXIM == nopmi_get_charger_ic_type())||(NOPMI_CHARGER_IC_SC == nopmi_get_charger_ic_type()))
