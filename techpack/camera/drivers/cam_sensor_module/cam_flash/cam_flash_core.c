@@ -510,8 +510,7 @@ int cam_flash_off(struct cam_flash_ctrl *flash_ctrl)
 	int rc = 0;
 /* Spes flashlight by muralivijay@github */
 #ifdef CONFIG_CAMERA_FLASH_SPES
-	struct cam_hw_soc_info  soc_info = flash_ctrl->soc_info;
-        extern struct gpio_flash_led mgpio_flash_led;
+	extern struct gpio_flash_led mgpio_flash_led;
 #endif
 
 	if (!flash_ctrl) {
@@ -538,10 +537,20 @@ int cam_flash_off(struct cam_flash_ctrl *flash_ctrl)
 
 /* Spes flashlight by muralivijay@github */
 #ifdef CONFIG_CAMERA_FLASH_SPES
-	cam_res_mgr_gpio_set_value(mgpio_flash_led.flash_now, 0);
-	cam_res_mgr_gpio_set_value(mgpio_flash_led.flash_en, 0);
-	cam_res_mgr_gpio_free(soc_info.dev, mgpio_flash_led.flash_now);
-	cam_res_mgr_gpio_free(soc_info.dev, mgpio_flash_led.flash_en);
+	if (gpio_is_valid(mgpio_flash_led.flash_now) &&
+	    mgpio_flash_led.flash_now_requested) {
+		cam_res_mgr_gpio_set_value(mgpio_flash_led.flash_now, 0);
+		cam_res_mgr_gpio_free(flash_ctrl->soc_info.dev,
+				      mgpio_flash_led.flash_now);
+		mgpio_flash_led.flash_now_requested = false;
+	}
+	if (gpio_is_valid(mgpio_flash_led.flash_en) &&
+	    mgpio_flash_led.flash_en_requested) {
+		cam_res_mgr_gpio_set_value(mgpio_flash_led.flash_en, 0);
+		cam_res_mgr_gpio_free(flash_ctrl->soc_info.dev,
+				      mgpio_flash_led.flash_en);
+		mgpio_flash_led.flash_en_requested = false;
+	}
 	CAM_INFO(CAM_FLASH, "Flash off Triggered flash_now %d with value 0 and flash_en %d with value 0", mgpio_flash_led.flash_now, mgpio_flash_led.flash_en);
 #endif
 	return 0;
@@ -554,12 +563,11 @@ static int cam_flash_low(
 	int i = 0, rc = 0;
 /* Spes flashlight by muralivijay@github */
 #ifdef CONFIG_CAMERA_FLASH_SPES
-	struct cam_hw_soc_info  soc_info = flash_ctrl->soc_info;
-        extern struct gpio_flash_led mgpio_flash_led;
+	extern struct gpio_flash_led mgpio_flash_led;
 #endif
 
-	if (!flash_data) {
-		CAM_ERR(CAM_FLASH, "Flash Data Null");
+	if (!flash_ctrl || !flash_data) {
+		CAM_ERR(CAM_FLASH, "Flash Ctrl/Data Null");
 		return -EINVAL;
 	}
 
@@ -576,11 +584,23 @@ static int cam_flash_low(
 
 /* Spes flashlight by muralivijay@github */
 #ifdef CONFIG_CAMERA_FLASH_SPES
+	if (!gpio_is_valid(mgpio_flash_led.flash_now)) {
+		CAM_ERR(CAM_FLASH, "Invalid flash_now GPIO %d",
+			mgpio_flash_led.flash_now);
+		return -EINVAL;
+	}
+
 	CAM_INFO(CAM_FLASH, "Flash low Triggered flash_now %d with value 1", mgpio_flash_led.flash_now);
-	rc = cam_res_mgr_gpio_request(soc_info.dev, mgpio_flash_led.flash_now, 0, "CUSTOM_GPIO1");
-	if(rc) {
-		CAM_ERR(CAM_FLASH, "gpio %d request fails", rc);
-		return rc;
+	if (!mgpio_flash_led.flash_now_requested) {
+		rc = cam_res_mgr_gpio_request(flash_ctrl->soc_info.dev,
+					      mgpio_flash_led.flash_now, 0,
+					      "CUSTOM_GPIO1");
+		if (rc) {
+			CAM_ERR(CAM_FLASH, "gpio %d request fails: %d",
+				mgpio_flash_led.flash_now, rc);
+			return rc;
+		}
+		mgpio_flash_led.flash_now_requested = true;
 	}
 
 	cam_res_mgr_gpio_set_value(mgpio_flash_led.flash_now, 1);
@@ -596,12 +616,11 @@ static int cam_flash_high(
 	int i = 0, rc = 0;
 /* Spes flashlight by muralivijay@github */
 #ifdef CONFIG_CAMERA_FLASH_SPES
-	struct cam_hw_soc_info  soc_info = flash_ctrl->soc_info;
-        extern struct gpio_flash_led mgpio_flash_led;
+	extern struct gpio_flash_led mgpio_flash_led;
 #endif
 
-	if (!flash_data) {
-		CAM_ERR(CAM_FLASH, "Flash Data Null");
+	if (!flash_ctrl || !flash_data) {
+		CAM_ERR(CAM_FLASH, "Flash Ctrl/Data Null");
 		return -EINVAL;
 	}
 
@@ -617,11 +636,23 @@ static int cam_flash_high(
 		CAM_ERR(CAM_FLASH, "Fire Flash Failed: %d", rc);
 
 #ifdef CONFIG_CAMERA_FLASH_SPES
+	if (!gpio_is_valid(mgpio_flash_led.flash_en)) {
+		CAM_ERR(CAM_FLASH, "Invalid flash_en GPIO %d",
+			mgpio_flash_led.flash_en);
+		return -EINVAL;
+	}
+
 	CAM_INFO(CAM_FLASH, "Flash high Triggered flash_en %d with value 1", mgpio_flash_led.flash_en);
-	rc = cam_res_mgr_gpio_request(soc_info.dev, mgpio_flash_led.flash_en, 0, "CUSTOM_GPIO1");
-	if(rc) {
-		CAM_ERR(CAM_FLASH, "gpio %d request fails", rc);
-		return rc;
+	if (!mgpio_flash_led.flash_en_requested) {
+		rc = cam_res_mgr_gpio_request(flash_ctrl->soc_info.dev,
+					      mgpio_flash_led.flash_en, 0,
+					      "CUSTOM_GPIO1");
+		if (rc) {
+			CAM_ERR(CAM_FLASH, "gpio %d request fails: %d",
+				mgpio_flash_led.flash_en, rc);
+			return rc;
+		}
+		mgpio_flash_led.flash_en_requested = true;
 	}
 
 	cam_res_mgr_gpio_set_value(mgpio_flash_led.flash_en, 1);

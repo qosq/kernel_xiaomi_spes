@@ -161,6 +161,8 @@ struct cam_flash_func_tbl {
 struct gpio_flash_led {
         int flash_en;
         int flash_now;
+        bool flash_en_requested;
+        bool flash_now_requested;
 };
 #endif
 

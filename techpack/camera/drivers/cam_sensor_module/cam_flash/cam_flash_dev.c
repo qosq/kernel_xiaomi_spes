@@ -12,8 +12,10 @@
 /* Spes flashlight by muralivijay@github */
 #ifdef CONFIG_CAMERA_FLASH_SPES
 struct gpio_flash_led mgpio_flash_led = {
-        .flash_en = 0,
-        .flash_now = 0,
+        .flash_en = -EINVAL,
+        .flash_now = -EINVAL,
+        .flash_en_requested = false,
+        .flash_now_requested = false,
 };
 #endif
 /* Spes flashlight by muralivijay@github */
@@ -546,19 +548,21 @@ static int32_t cam_flash_platform_probe(struct platform_device *pdev)
                 /*Xiaomi added tlmm 85 pin in dts used as flash mode in camera */
                 mgpio_flash_led.flash_en = of_get_named_gpio(gnode, "qcom,flash-gpios", 0);
                 if (!gpio_is_valid(mgpio_flash_led.flash_en)) {
-                // Handle error if GPIO is not valid
-                CAM_ERR(CAM_FLASH, "Invalid GPIO for flash_en");
-               }
-                CAM_INFO(CAM_FLASH, "flash_en GPIO: %d", mgpio_flash_led.flash_en);
+                        CAM_ERR(CAM_FLASH, "Invalid GPIO for flash_en");
+                        mgpio_flash_led.flash_en = -EINVAL;
+                } else {
+                        CAM_INFO(CAM_FLASH, "flash_en GPIO: %d", mgpio_flash_led.flash_en);
+                }
 
                 // Get flash_now GPIO
                 /*Xiaomi added pm6125_gpios 2 pin in dts  mainly used as torch mode */
                 mgpio_flash_led.flash_now = of_get_named_gpio(gnode, "qcom,flash-gpios", 1);
                 if (!gpio_is_valid(mgpio_flash_led.flash_now)) {
-                // Handle error if GPIO is not valid
-                CAM_ERR(CAM_FLASH, "Invalid GPIO for flash_en");
-               }
-                CAM_INFO(CAM_FLASH, "flash_now GPIO: %d", mgpio_flash_led.flash_now);
+                        CAM_ERR(CAM_FLASH, "Invalid GPIO for flash_now");
+                        mgpio_flash_led.flash_now = -EINVAL;
+                } else {
+                        CAM_INFO(CAM_FLASH, "flash_now GPIO: %d", mgpio_flash_led.flash_now);
+                }
 #endif
 /* Spes flashlight by muralivijay@github */
 
