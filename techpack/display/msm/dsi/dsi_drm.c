@@ -203,12 +203,24 @@ static int dsi_bridge_attach(struct drm_bridge *bridge)
 static void dsi_bridge_pre_enable(struct drm_bridge *bridge)
 {
 	int rc = 0;
-	struct dsi_bridge *c_bridge = to_dsi_bridge(bridge);
-	struct drm_device *dev = bridge->dev;
+	struct dsi_bridge *c_bridge;
+	struct drm_device *dev;
 	int event = 0;
-        struct drm_notify_data g_notify_data;
+	struct drm_notify_data g_notify_data;
+
+	if (!bridge || !bridge->dev) {
+		DSI_ERR("Invalid params\n");
+		return;
+	}
+
+	c_bridge = to_dsi_bridge(bridge);
+	if (!c_bridge || !c_bridge->display || !c_bridge->display->panel) {
+		DSI_ERR("Incorrect bridge details\n");
+		return;
+	}
 
 	/*add for thermal begin*/
+	dev = bridge->dev;
 	if (dev->doze_state == DRM_BLANK_POWERDOWN) {
 		dev->doze_state = DRM_BLANK_UNBLANK;
 		pr_err("%s power on from power off\n", __func__);
@@ -217,17 +229,9 @@ static void dsi_bridge_pre_enable(struct drm_bridge *bridge)
 	g_notify_data.data = &event;
 	/*add for thermal end*/
 
-	if (!bridge) {
-		DSI_ERR("Invalid params\n");
-		return;
-	}
-
-	if (!c_bridge || !c_bridge->display || !c_bridge->display->panel) {
-		DSI_ERR("Incorrect bridge details\n");
-		return;
-	}
-
-	if (bridge->encoder->crtc->state->active_changed)
+	if (bridge->encoder && bridge->encoder->crtc &&
+	    bridge->encoder->crtc->state &&
+	    bridge->encoder->crtc->state->active_changed)
 		atomic_set(&c_bridge->display->panel->esd_recovery_pending, 0);
 
 	/*add for thermal begin*/
@@ -266,6 +270,8 @@ static void dsi_bridge_pre_enable(struct drm_bridge *bridge)
 		DSI_ERR("[%d] DSI display enable failed, rc=%d\n",
 				c_bridge->id, rc);
 		(void)dsi_display_unprepare(c_bridge->display);
+		SDE_ATRACE_END("dsi_display_enable");
+		return;
 	}
 
 	/*add for thermal begin*/
@@ -372,12 +378,24 @@ static void dsi_bridge_disable(struct drm_bridge *bridge)
 static void dsi_bridge_post_disable(struct drm_bridge *bridge)
 {
 	int rc = 0;
-	struct dsi_bridge *c_bridge = to_dsi_bridge(bridge);
-	struct drm_device *dev = bridge->dev;
+	struct dsi_bridge *c_bridge;
+	struct drm_device *dev;
 	int event = 0;
-        struct drm_notify_data g_notify_data;
+	struct drm_notify_data g_notify_data;
+
+	if (!bridge || !bridge->dev) {
+		DSI_ERR("Invalid params\n");
+		return;
+	}
+
+	c_bridge = to_dsi_bridge(bridge);
+	if (!c_bridge || !c_bridge->display) {
+		DSI_ERR("Incorrect bridge details\n");
+		return;
+	}
 
 	/*add for thermal begin*/
+	dev = bridge->dev;
 	if (dev->doze_state == DRM_BLANK_UNBLANK) {
 		dev->doze_state = DRM_BLANK_POWERDOWN;
 		pr_err("%s wrong doze state\n", __func__);
@@ -385,11 +403,6 @@ static void dsi_bridge_post_disable(struct drm_bridge *bridge)
 	event = dev->doze_state;
 	g_notify_data.data = &event;
 	/*add for thermal end*/
-
-	if (!bridge) {
-		DSI_ERR("Invalid params\n");
-		return;
-	}
 
 	/*add for thermal begin*/
 	drm_notifier_call_chain(DRM_EARLY_EVENT_BLANK, &g_notify_data);
@@ -402,6 +415,7 @@ static void dsi_bridge_post_disable(struct drm_bridge *bridge)
 		DSI_ERR("[%d] DSI display disable failed, rc=%d\n",
 		       c_bridge->id, rc);
 		SDE_ATRACE_END("dsi_display_disable");
+		SDE_ATRACE_END("dsi_bridge_post_disable");
 		return;
 	}
 	SDE_ATRACE_END("dsi_display_disable");

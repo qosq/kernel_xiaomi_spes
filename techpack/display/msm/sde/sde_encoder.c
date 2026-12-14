@@ -5043,8 +5043,8 @@ void sde_encoder_kickoff(struct drm_encoder *drm_enc, bool is_error)
 	struct sde_encoder_phys *phys;
 	ktime_t wakeup_time;
 	unsigned int i;
-	struct sde_connector *sde_conn;
-	struct dsi_display *display;
+	struct sde_connector *sde_conn = NULL;
+	struct dsi_display *display = NULL;
 
 	if (!drm_enc) {
 		SDE_ERROR("invalid encoder\n");
@@ -5053,24 +5053,25 @@ void sde_encoder_kickoff(struct drm_encoder *drm_enc, bool is_error)
 	SDE_ATRACE_BEGIN("encoder_kickoff");
 	sde_enc = to_sde_encoder_virt(drm_enc);
 
-	sde_conn = to_sde_connector(sde_enc->cur_master->connector);
-        if (!sde_conn)
-		SDE_ERROR("fps sde_encoder_kickoff sde_conn is null\n");
-	display = sde_conn->display;
-        if (!display)
-		SDE_ERROR("fps sde_encoder_kickoff display is null\n");
-
 	SDE_DEBUG_ENC(sde_enc, "\n");
 
 	/* create a 'no pipes' commit to release buffers on errors */
 	if (is_error)
 		_sde_encoder_reset_ctl_hw(drm_enc);
 
-	if (display->panel->panel_initialized &&
-			display->panel->cur_mode->timing.refresh_rate == 60 &&
-			(display->panel->dsi_refresh_flag == 90)) {
-		dsi_set_backlight_control(display->panel, display->panel->cur_mode);
+	if (sde_enc->cur_master && sde_enc->cur_master->connector) {
+		sde_conn = to_sde_connector(sde_enc->cur_master->connector);
+		if (sde_conn &&
+		    sde_conn->connector_type == DRM_MODE_CONNECTOR_DSI)
+			display = sde_conn->display;
 	}
+
+	if (display && display->panel && display->panel->cur_mode &&
+	    display->panel->panel_initialized &&
+	    display->panel->cur_mode->timing.refresh_rate == 60 &&
+	    display->panel->dsi_refresh_flag == 90)
+		dsi_set_backlight_control(display->panel,
+					  display->panel->cur_mode);
 
 	/* All phys encs are ready to go, trigger the kickoff */
 	_sde_encoder_kickoff_phys(sde_enc);
