@@ -280,20 +280,26 @@ static void dsi_bridge_pre_enable(struct drm_bridge *bridge)
 									rc);
 }
 
-static int dsi_bridge_get_panel_info(struct drm_bridge *bridge, char *buf)
+static int dsi_bridge_get_panel_info(struct drm_bridge *bridge, char *buf,
+				     size_t size)
 {
-	int rc = 0;
-	struct dsi_bridge *c_bridge = to_dsi_bridge(bridge);
+	struct dsi_bridge *c_bridge;
 
-	if (!c_bridge) {
+	if (!bridge || !buf || !size) {
 		DSI_ERR("Invalid params\n");
-		return rc;
+		return 0;
+	}
+
+	c_bridge = to_dsi_bridge(bridge);
+	if (!c_bridge || !c_bridge->display) {
+		DSI_ERR("Invalid params\n");
+		return 0;
 	}
 
 	if (c_bridge->display->name)
-		return snprintf(buf, PAGE_SIZE, c_bridge->display->name);
+		return scnprintf(buf, size, "%s", c_bridge->display->name);
 
-	return rc;
+	return 0;
 }
 
 static void dsi_bridge_enable(struct drm_bridge *bridge)

@@ -238,7 +238,8 @@ struct drm_bridge_funcs {
 	 */
 	void (*enable)(struct drm_bridge *bridge);
 
-	int (*disp_get_panel_info)(struct drm_bridge *bridge, char *name);
+	int (*disp_get_panel_info)(struct drm_bridge *bridge, char *name,
+				   size_t size);
 
 	/**
 	 * @atomic_pre_enable:

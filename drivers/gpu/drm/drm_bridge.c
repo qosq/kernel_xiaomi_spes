@@ -327,14 +327,15 @@ void drm_bridge_pre_enable(struct drm_bridge *bridge)
 EXPORT_SYMBOL(drm_bridge_pre_enable);
 
 /* Panel info */
-int drm_get_panel_info(struct drm_bridge *bridge, char *buf)
+int drm_get_panel_info(struct drm_bridge *bridge, char *buf, size_t size)
 {
 	int rc = 0;
-	if (!bridge)
+
+	if (!bridge || !bridge->funcs || !buf || !size)
 		return rc;
 
 	if (bridge->funcs->disp_get_panel_info)
-		return bridge->funcs->disp_get_panel_info(bridge, buf);
+		return bridge->funcs->disp_get_panel_info(bridge, buf, size);
 
 	return rc;
 }

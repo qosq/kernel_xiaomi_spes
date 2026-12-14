@@ -229,7 +229,8 @@ static ssize_t modes_show(struct device *device,
 }
 
 #ifdef CONFIG_TARGET_PROJECT_K7T
-extern int drm_get_panel_info(struct drm_bridge *bridge, char *name);
+extern int drm_get_panel_info(struct drm_bridge *bridge, char *name,
+			      size_t size);
 static ssize_t panel_info_show(struct device *device,
 			    struct device_attribute *attr,
 			   char *buf)
@@ -242,25 +243,24 @@ static ssize_t panel_info_show(struct device *device,
 	struct drm_bridge *bridge = NULL;
 
 	connector = to_drm_connector(device);
-	if (!connector)
-		return written;
+	if (!connector || !connector->dev)
+		return 0;
 
+	mutex_lock(&connector->dev->mode_config.mutex);
 	encoder = connector->encoder;
-	if (!encoder)
-		return written;
+	if (encoder)
+		bridge = encoder->bridge;
+	if (bridge)
+		written = drm_get_panel_info(bridge, pname, sizeof(pname));
+	mutex_unlock(&connector->dev->mode_config.mutex);
 
-	bridge = encoder->bridge;
-	if (!bridge)
-		return written;
-
-	written = drm_get_panel_info(bridge, pname);
-	if (written)
-	{
-		strncpy(pname_temp, pname+10, 32);
-		pname_temp[33] = '\0';
-		return snprintf(buf, PAGE_SIZE, "panel_name=%s_display\n", pname_temp);
+	if (written > 10) {
+		strscpy(pname_temp, pname + 10,
+			min_t(size_t, 33, sizeof(pname_temp)));
+		return scnprintf(buf, PAGE_SIZE, "panel_name=%s_display\n",
+				 pname_temp);
 	}
-	return written;
+	return 0;
 }
 #endif
 
