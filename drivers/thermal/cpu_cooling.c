@@ -207,6 +207,13 @@ void cpu_limits_set_level(unsigned int cpu, unsigned int max_freq)
 					break;
 				}
 			}
+			if (!found && cpufreq_cdev->cdev) {
+				/* max_freq exceeds table max: remove ceiling */
+				cdev = cpufreq_cdev->cdev;
+				get_device(&cdev->device);
+				state = 0;
+				found = true;
+			}
 
 			break;
 		}
