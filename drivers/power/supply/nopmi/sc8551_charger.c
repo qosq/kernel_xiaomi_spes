@@ -989,6 +989,8 @@ static int sc8551_get_adc_data(struct sc8551 *sc, int channel,  int *result)
 	if(channel < 0 || channel >= ADC_MAX_NUM) return 0;
 
 	ret = sc8551_read_byte(sc, ADC_REG_BASE + (channel << 1), &val_h);
+	if (ret < 0)
+		return ret;
 	ret = sc8551_read_byte(sc, ADC_REG_BASE + (channel << 1) + 1, &val_l);
 
 	if (ret < 0)
