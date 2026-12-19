@@ -5490,6 +5490,10 @@ static void binder_add_freeze_work(struct binder_proc *proc, bool is_frozen)
 			}
 			ref->freeze->work.type = BINDER_WORK_FROZEN_BINDER;
 			if (list_empty(&ref->freeze->work.entry)) {
+				if (ref->freeze->is_frozen == is_frozen) {
+					binder_inner_proc_unlock(ref->proc);
+					continue;
+				}
 				ref->freeze->is_frozen = is_frozen;
 				binder_enqueue_work_ilocked(&ref->freeze->work,
 							    &ref->proc->todo);
@@ -5557,6 +5561,7 @@ static int binder_ioctl_freeze(struct binder_freeze_info *info,
 		binder_inner_proc_lock(target_proc);
 		target_proc->is_frozen = false;
 		binder_inner_proc_unlock(target_proc);
+		binder_add_freeze_work(target_proc, false);
 	} else {
 		binder_add_freeze_work(target_proc, true);
 	}
