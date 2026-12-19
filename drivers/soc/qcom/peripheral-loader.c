@@ -1131,6 +1131,29 @@ static int pil_notify_aop(struct pil_desc *desc, char *status)
 
 /* Synchronize request_firmware() with suspend */
 static DECLARE_RWSEM(pil_pm_rwsem);
+static struct wakeup_source *pil_pm_ws;
+static DEFINE_SPINLOCK(pil_pm_ws_lock);
+static unsigned int pil_pm_ws_count;
+
+static void pil_pm_ws_get(void)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&pil_pm_ws_lock, flags);
+	if (pil_pm_ws && pil_pm_ws_count++ == 0)
+		__pm_stay_awake(pil_pm_ws);
+	spin_unlock_irqrestore(&pil_pm_ws_lock, flags);
+}
+
+static void pil_pm_ws_put(void)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&pil_pm_ws_lock, flags);
+	if (pil_pm_ws && pil_pm_ws_count > 0 && --pil_pm_ws_count == 0)
+		__pm_relax(pil_pm_ws);
+	spin_unlock_irqrestore(&pil_pm_ws_lock, flags);
+}
 
 struct pil_seg_data {
 	struct pil_desc *desc;
@@ -1246,8 +1269,10 @@ int pil_boot(struct pil_desc *desc)
 
 	if (!down_read_trylock(&pil_pm_rwsem)) {
 		pil_info(desc, "Aborting suspend to load image\n");
+		pil_pm_ws_get();
 		pm_system_wakeup();
 		down_read(&pil_pm_rwsem);
+		pil_pm_ws_put();
 	}
 	snprintf(fw_name, sizeof(fw_name), "%s.mdt", desc->fw_name);
 	ret = request_firmware(&fw, fw_name, desc->dev);
@@ -1713,6 +1738,7 @@ static int __init msm_pil_init(void)
 		pr_warn("Failed to setup PIL ipc logging\n");
 #endif
 out:
+	pil_pm_ws = wakeup_source_register(NULL, "pil_pm_abort");
 	return register_pm_notifier(&pil_pm_notifier);
 }
 subsys_initcall(msm_pil_init);
@@ -1722,6 +1748,10 @@ static void __exit msm_pil_exit(void)
 	if (pil_wq)
 		destroy_workqueue(pil_wq);
 	unregister_pm_notifier(&pil_pm_notifier);
+	if (pil_pm_ws) {
+		wakeup_source_unregister(pil_pm_ws);
+		pil_pm_ws = NULL;
+	}
 	if (pil_info_base)
 		iounmap(pil_info_base);
 }
