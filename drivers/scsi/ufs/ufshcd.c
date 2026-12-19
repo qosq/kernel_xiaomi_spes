@@ -2146,8 +2146,13 @@ static void ufshcd_ungate_work(struct work_struct *work)
 	spin_unlock_irqrestore(hba->host->host_lock, flags);
 	ufshcd_hba_vreg_set_hpm(hba);
 	ret = ufshcd_enable_clocks(hba);
-	if (ret)
+	if (ret) {
+		spin_lock_irqsave(hba->host->host_lock, flags);
+		if (hba->clk_gating.state == REQ_CLKS_ON)
+			hba->clk_gating.state = CLKS_OFF;
+		spin_unlock_irqrestore(hba->host->host_lock, flags);
 		goto unblock_reqs;
+	}
 
 	ufshcd_enable_irq(hba);
 
@@ -2259,6 +2264,11 @@ start:
 		flush_work(&hba->clk_gating.ungate_work);
 		/* Make sure state is CLKS_ON before returning */
 		spin_lock_irqsave(hba->host->host_lock, flags);
+		if (hba->clk_gating.state == CLKS_OFF) {
+			rc = -EIO;
+			hba->clk_gating.active_reqs--;
+			break;
+		}
 		goto start;
 	default:
 		dev_err(hba->dev, "%s: clk gating is in invalid state %d\n",
@@ -9856,7 +9866,7 @@ static int ufshcd_setup_clocks(struct ufs_hba *hba, bool on,
 	if (on) {
 		ret = ufshcd_vops_setup_clocks(hba, on, POST_CHANGE);
 		if (ret)
-			return ret;
+			goto out;
 	}
 
 	/*
@@ -9872,8 +9882,10 @@ out:
 			/* Can't do much if this fails */
 			(void) ufshcd_vops_set_bus_vote(hba, false);
 		list_for_each_entry(clki, head, list) {
-			if (!IS_ERR_OR_NULL(clki->clk) && clki->enabled)
+			if (!IS_ERR_OR_NULL(clki->clk) && clki->enabled) {
 				clk_disable_unprepare(clki->clk);
+				clki->enabled = false;
+			}
 		}
 	} else if (!ret && on) {
 		spin_lock_irqsave(hba->host->host_lock, flags);
