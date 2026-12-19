@@ -97,7 +97,8 @@ int nopmi_get_quick_charge_type(struct power_supply *usb_psy)
 	int i = 0;
 	int ret = 0;
 	enum power_supply_type chg_type;
-	struct power_supply *batt_psy;
+	struct power_supply *batt_psy = NULL;
+	bool put_usb = false;
 	int pd_verifed;
 	static bool is_single_flash = false;
 
@@ -108,29 +109,30 @@ int nopmi_get_quick_charge_type(struct power_supply *usb_psy)
 			pr_err("usb supply not found, defer probe\n");
 			return -EINVAL;
 		}
+		put_usb = true;
 	}
 
 	ret = power_supply_get_property(usb_psy,
 				POWER_SUPPLY_PROP_REAL_TYPE, &prop);
 	if (ret < 0) {
 		pr_err("couldn't read usb real type, ret=%d\n", ret);
-		return -EINVAL;
+		ret = -EINVAL;
+		goto out;
 	}
 	chg_type = prop.intval;
 
-	if(!batt_psy)
-	{
-		batt_psy = power_supply_get_by_name("battery");
-		if(!batt_psy){
-			pr_err("battery supply not found, defer probe\n");
-			return -EINVAL;
-		}
+	batt_psy = power_supply_get_by_name("battery");
+	if(!batt_psy){
+		pr_err("battery supply not found, defer probe\n");
+		ret = -EINVAL;
+		goto out;
 	}
 
 	ret = power_supply_get_property(batt_psy, POWER_SUPPLY_PROP_TEMP, &prop);
 	if (ret < 0) {
 		pr_err("couldn't read batt temp property, ret=%d\n", ret);
-		return -EINVAL;
+		ret = -EINVAL;
+		goto out;
 	}
 
 	pr_debug("battery temp: %d", prop.intval);
@@ -140,7 +142,8 @@ int nopmi_get_quick_charge_type(struct power_supply *usb_psy)
 			power_supply_changed(usb_psy);
 		}
 		is_single_flash = true;
-		return 0;
+		ret = 0;
+		goto out;
 	} else {
 		if (usb_psy && is_single_flash){
 			pr_info("battery temp returned to normal");
@@ -149,25 +152,35 @@ int nopmi_get_quick_charge_type(struct power_supply *usb_psy)
 		is_single_flash = false;
 	}
 
-	if (NOPMI_CHARGER_IC_MAXIM == nopmi_get_charger_ic_type())
-		pd_verifed = g_usbc_data->verifed;
-	else if (NOPMI_CHARGER_IC_SYV == nopmi_get_charger_ic_type())
+	if (NOPMI_CHARGER_IC_MAXIM == nopmi_get_charger_ic_type()) {
+		struct max77729_usbc_platform_data *usbc = READ_ONCE(g_usbc_data);
+
+		pd_verifed = usbc ? usbc->verifed : 0;
+	} else if (NOPMI_CHARGER_IC_SYV == nopmi_get_charger_ic_type())
 		pd_verifed = adapter_dev_get_pd_verified();
 	else
 		pd_verifed = 1;
 
 	if ((chg_type == POWER_SUPPLY_TYPE_USB_PD) && pd_verifed) {
-		return QUICK_CHARGE_TURBE;
+		ret = QUICK_CHARGE_TURBE;
+		goto out;
 	}
 
+	ret = 0;
 	while (adapter_cap[i].adap_type != 0) {
 		if (chg_type == adapter_cap[i].adap_type) {
-			return adapter_cap[i].adap_cap;
+			ret = adapter_cap[i].adap_cap;
+			break;
 		}
 		i++;
 	}
 
-	return 0;
+out:
+	if (batt_psy)
+		power_supply_put(batt_psy);
+	if (put_usb)
+		power_supply_put(usb_psy);
+	return ret;
 }
 
 

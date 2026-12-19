@@ -68,10 +68,12 @@ static int nopmi_chg_jeita_get_batt_id(struct nopmi_chg_jeita_st *nopmi_chg_jeit
 	int ret = 0;
 	int batt_id;
 
-	nopmi_chg_jeita->bms_psy = power_supply_get_by_name("bms");
 	if (!nopmi_chg_jeita->bms_psy) {
-		pr_err("usb supply not found, defer probe\n");
-		return -EINVAL;
+		nopmi_chg_jeita->bms_psy = power_supply_get_by_name("bms");
+		if (!nopmi_chg_jeita->bms_psy) {
+			pr_err("bms supply not found, defer probe\n");
+			return -EINVAL;
+		}
 	}
 
 	ret = power_supply_get_property(nopmi_chg_jeita->bms_psy,
@@ -91,10 +93,12 @@ static int nopmi_chg_jeita_get_pd_active(struct nopmi_chg_jeita_st *nopmi_chg_je
 	int ret = 0;
 	int pd_active;
 
-	nopmi_chg_jeita->usb_psy = power_supply_get_by_name("usb");
 	if (!nopmi_chg_jeita->usb_psy) {
-		pr_err("usb supply not found, defer probe\n");
-		return -EINVAL;
+		nopmi_chg_jeita->usb_psy = power_supply_get_by_name("usb");
+		if (!nopmi_chg_jeita->usb_psy) {
+			pr_err("usb supply not found, defer probe\n");
+			return -EINVAL;
+		}
 	}
 
 	ret = power_supply_get_property(nopmi_chg_jeita->usb_psy,
@@ -114,10 +118,12 @@ static int nopmi_chg_jeita_get_charger_term_current(struct nopmi_chg_jeita_st *n
 	int ret = 0;
 	int term_curr;
 
-	nopmi_chg_jeita->usb_psy = power_supply_get_by_name("usb");
 	if (!nopmi_chg_jeita->usb_psy) {
-		pr_err("usb supply not found, defer probe\n");
-		return -EINVAL;
+		nopmi_chg_jeita->usb_psy = power_supply_get_by_name("usb");
+		if (!nopmi_chg_jeita->usb_psy) {
+			pr_err("usb supply not found, defer probe\n");
+			return -EINVAL;
+		}
 	}
 
 	ret = power_supply_get_property(nopmi_chg_jeita->usb_psy,
@@ -136,10 +142,12 @@ static int nopmi_chg_jeita_set_charger_current(struct nopmi_chg_jeita_st *nopmi_
 	union power_supply_propval prop = {0, };
 	int ret = 0;
 	pr_err("2021.09.10 wsy start %s:current is %d\n", __func__, cc);
-	nopmi_chg_jeita->bbc_psy = power_supply_get_by_name("bbc");
 	if (!nopmi_chg_jeita->bbc_psy) {
-		pr_err("bbc supply not found, defer probe\n");
-		return -EINVAL;
+		nopmi_chg_jeita->bbc_psy = power_supply_get_by_name("bbc");
+		if (!nopmi_chg_jeita->bbc_psy) {
+			pr_err("bbc supply not found, defer probe\n");
+			return -EINVAL;
+		}
 	}
 	prop.intval = cc;
 	ret = power_supply_set_property(nopmi_chg_jeita->bbc_psy,
@@ -158,10 +166,12 @@ static int nopmi_chg_jeita_set_charger_voltage(struct nopmi_chg_jeita_st *nopmi_
 	int ret = 0;
 	
 	pr_err("2021.09.10 wsy start %s:voltage is %d\n", __func__, cv);
-	nopmi_chg_jeita->bbc_psy = power_supply_get_by_name("bbc");
 	if (!nopmi_chg_jeita->bbc_psy) {
-		pr_err("bbc supply not found, defer probe\n");
-		return -EINVAL;
+		nopmi_chg_jeita->bbc_psy = power_supply_get_by_name("bbc");
+		if (!nopmi_chg_jeita->bbc_psy) {
+			pr_err("bbc supply not found, defer probe\n");
+			return -EINVAL;
+		}
 	}
 	prop.intval = cv;
 	ret = power_supply_set_property(nopmi_chg_jeita->bbc_psy,
@@ -437,6 +447,7 @@ static void nopmi_chg_handle_jeita_current(struct nopmi_chg_jeita_st *nopmi_chg_
                 sc8551_charge_enable_flag = pval.intval;
                 pr_debug("bq2589x_charger:get sc8551_charge_enable_flag:%d\n", sc8551_charge_enable_flag);
                 }
+		power_supply_put(sc8551_psy);
 	} else {
                 pr_err("bq2589x_charger:sc8551_psy = power_supply_get_by_name(sc8551-standalone) error.\n");
         }
