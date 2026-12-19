@@ -613,11 +613,10 @@ static void set_tlb_ubc_flush_pending(struct mm_struct *mm, bool writable,
 	tlb_ubc->flush_required = true;
 
 	/*
-	 * Ensure compiler does not re-order the setting of tlb_flush_batched
-	 * before the PTE is cleared.
+	 * Order PTE clearing before publishing the batched flush generation.
 	 */
-	barrier();
-	mm->tlb_flush_batched = true;
+	smp_mb__before_atomic();
+	atomic_inc(&mm->tlb_flush_batched);
 
 	/*
 	 * If the PTE was dirty then it's best to assume it's writable. The
@@ -657,15 +656,24 @@ static bool should_defer_flush(struct mm_struct *mm, enum ttu_flags flags)
  */
 void flush_tlb_batched_pending(struct mm_struct *mm)
 {
-	if (mm->tlb_flush_batched) {
+	int pending = atomic_read(&mm->tlb_flush_batched);
+	int flushed = atomic_read(&mm->tlb_flush_batched_flushed);
+
+	if (pending != flushed) {
 		flush_tlb_mm(mm);
 
 		/*
-		 * Do not allow the compiler to re-order the clearing of
-		 * tlb_flush_batched before the tlb is flushed.
+		 * Advance the flushed generation only forward so a concurrent
+		 * flush cannot clobber a newer pending generation (and avoid
+		 * ABA from resetting a counter to zero).
 		 */
-		barrier();
-		mm->tlb_flush_batched = false;
+		while ((int)(pending - flushed) > 0) {
+			int old = atomic_cmpxchg(&mm->tlb_flush_batched_flushed,
+						 flushed, pending);
+			if (old == flushed)
+				break;
+			flushed = old;
+		}
 	}
 }
 #else

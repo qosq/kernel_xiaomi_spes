@@ -506,7 +506,8 @@ struct mm_struct {
 		atomic_t tlb_flush_pending;
 #ifdef CONFIG_ARCH_WANT_BATCHED_UNMAP_TLB_FLUSH
 		/* See flush_tlb_batched_pending() */
-		bool tlb_flush_batched;
+		atomic_t tlb_flush_batched;
+		atomic_t tlb_flush_batched_flushed;
 #endif
 		struct uprobes_state uprobes_state;
 #ifdef CONFIG_HUGETLB_PAGE
@@ -630,6 +631,10 @@ extern void tlb_finish_mmu(struct mmu_gather *tlb,
 static inline void init_tlb_flush_pending(struct mm_struct *mm)
 {
 	atomic_set(&mm->tlb_flush_pending, 0);
+#ifdef CONFIG_ARCH_WANT_BATCHED_UNMAP_TLB_FLUSH
+	atomic_set(&mm->tlb_flush_batched, 0);
+	atomic_set(&mm->tlb_flush_batched_flushed, 0);
+#endif
 }
 
 static inline void inc_tlb_flush_pending(struct mm_struct *mm)
