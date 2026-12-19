@@ -225,6 +225,14 @@ static int max77729_set_fast_charge_mode(struct max77729_charger_data *charger, 
 	return rc;
 }
 
+static void max77729_fast_charge_work(struct work_struct *work)
+{
+	struct max77729_charger_data *charger =
+		container_of(work, struct max77729_charger_data, fast_charge_work);
+
+	max77729_set_fast_charge_mode(charger, READ_ONCE(charger->pd_active));
+}
+
 static bool max77729_set_aicl_irq_enabled(struct max77729_charger_data *charger,
 					  bool enable)
 {
@@ -2328,7 +2336,7 @@ int max77729_usb_set_property(struct power_supply *psy,
 		break;
 	case POWER_SUPPLY_PROP_PD_ACTIVE:
 		/* if (charger->pd_active != val->intval) { */
-			charger->pd_active = val->intval;
+			WRITE_ONCE(charger->pd_active, val->intval);
 			schedule_delayed_work(&charger->notify_work, msecs_to_jiffies(300));
 			pr_debug("max77729_usb_set_property PD_ACTIVE:%d\n", charger->pd_active);
 			if (charger->pd_active == 2){
@@ -2336,7 +2344,7 @@ int max77729_usb_set_property(struct power_supply *psy,
 			} else {
 				value.intval = 0;
 			}
-			max77729_set_fast_charge_mode(charger, charger->pd_active);
+			schedule_work(&charger->fast_charge_work);
 		/* } */
    	break;
 	case POWER_SUPPLY_PROP_PRESENT:
@@ -2822,6 +2830,7 @@ static void max77729_aicl_isr_work(struct work_struct *work)
 	bool aicl_mode = false, aicl_enabled;
 	u8 aicl_state = 0, reg_data;
 	int aicl_current = 0;
+	int ret;
 
 	mutex_lock(&charger->aicl_lock);
 	aicl_enabled = charger->irq_aicl_requested && charger->irq_aicl_enabled == 1;
@@ -2842,7 +2851,11 @@ static void max77729_aicl_isr_work(struct work_struct *work)
 	/* mutex_lock(&charger->charger_mutex); */
 	/* check and unlock */
 	check_charger_unlock_state(charger);
-	max77729_read_reg(charger->i2c, MAX77729_CHG_REG_INT_OK, &aicl_state);
+	ret = max77729_read_reg(charger->i2c, MAX77729_CHG_REG_INT_OK, &aicl_state);
+	if (ret < 0) {
+		__pm_relax(charger->aicl_ws);
+		return;
+	}
 
 	if (!(aicl_state & MAX77729_AICL_OK)) {
 		reduce_input_current(charger, REDUCE_CURRENT_STEP);
@@ -4028,6 +4041,7 @@ static void max77729_charger_cancel_works(struct max77729_charger_data *charger)
 	cancel_delayed_work_sync(&charger->notify_work);
 	cancel_delayed_work_sync(&charger->period_work);
 	cancel_delayed_work_sync(&charger->batt_notify_work);
+	cancel_work_sync(&charger->fast_charge_work);
 	cancel_delayed_work_sync(&charger->isr_work);
 }
 
@@ -4138,6 +4152,7 @@ static int max77729_charger_probe(struct platform_device *pdev)
 	INIT_DELAYED_WORK(&charger->aicl_work, max77729_aicl_isr_work);
 	INIT_DELAYED_WORK(&charger->notify_work, max77729_notify_work);
 	INIT_DELAYED_WORK(&charger->batt_notify_work, max77729_batt_notify_work);
+	INIT_WORK(&charger->fast_charge_work, max77729_fast_charge_work);
 	INIT_DELAYED_WORK(&charger->period_work, max77729_period_work);
 	INIT_DELAYED_WORK(&charger->adapter_change_work, max77729_adapter_changed_work);
 	INIT_DELAYED_WORK(&charger->isr_work, max77729_chg_isr_work);

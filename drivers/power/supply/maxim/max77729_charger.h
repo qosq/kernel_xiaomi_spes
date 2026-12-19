@@ -400,6 +400,7 @@ struct max77729_charger_data {
 	struct delayed_work	isr_work;
 	struct delayed_work notify_work;
 	struct delayed_work batt_notify_work;
+	struct work_struct fast_charge_work;
 
 	/* mutex */
 	struct mutex            charger_mutex;
